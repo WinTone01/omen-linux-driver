@@ -40,9 +40,23 @@ say() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
 die() { printf '\033[31mERROR:\033[0m %s\n' "$1" >&2; exit 1; }
 
 say "1. Prerequisites"
-[ -d "$BUILD" ] || die "$BUILD is missing. Install the kernel headers package (e.g. linux-cachyos-headers)."
-command -v make >/dev/null || die "make is missing. Install 'base-devel'."
-command -v curl >/dev/null || die "curl is missing."
+# shellcheck source=../../lib/deps.sh
+. "$HERE/../../lib/deps.sh"
+# What is missing is installed rather than reported: the headers, make, curl
+# and - for a clang-built kernel - clang and LLD.
+NEED=()
+[ -d "$BUILD" ]  || NEED+=(headers)
+deps_have make   || NEED+=(toolchain)
+deps_have curl   || NEED+=(curl)
+if deps_kernel_is_clang; then
+  deps_have clang  || NEED+=(clang)
+  deps_have ld.lld || NEED+=(clang)
+fi
+if [ ${#NEED[@]} -gt 0 ]; then
+  echo "  missing: ${NEED[*]} - installing"
+  deps_install "${NEED[@]}" || die "could not install: ${NEED[*]}. Install them with your package manager and run this again."
+fi
+[ -d "$BUILD" ] || die "$BUILD is still missing after installing the headers. Was the kernel updated without a reboot? Reboot and run this again."
 echo "  kernel : $KVER"
 echo "  build  : $BUILD"
 
@@ -52,8 +66,8 @@ echo "  build  : $BUILD"
 # The module has to be produced with the same compiler as the kernel.
 LLVM_ARGS=()
 if grep -q '^CONFIG_CC_IS_CLANG=y' "$BUILD/.config" 2>/dev/null; then
-  command -v clang  >/dev/null || die "the kernel was built with clang but clang is missing. Install it: 'sudo pacman -S clang lld llvm'."
-  command -v ld.lld >/dev/null || die "the kernel was linked with LLD but ld.lld is missing. Install it: 'sudo pacman -S lld'."
+  command -v clang  >/dev/null || die "the kernel was built with clang but clang is missing."
+  command -v ld.lld >/dev/null || die "the kernel was linked with LLD but ld.lld is missing."
   LLVM_ARGS=(LLVM=1)
   KCC=$(sed -n 's/^CONFIG_CC_VERSION_TEXT="\(.*\)"$/\1/p' "$BUILD/.config")
   MYCC=$(clang --version | head -1)
@@ -76,9 +90,19 @@ echo "  tag    : $TAG"
 
 say "2. Downloading hp-wmi.c"
 mkdir -p "$WORK"
-URL="https://raw.githubusercontent.com/torvalds/linux/$TAG/drivers/platform/x86/hp/hp-wmi.c"
-echo "  $URL"
-curl -fsSL "$URL" -o "$WORK/hp-wmi.c" || die "download failed. Is the tag $TAG correct?"
+# git.kernel.org first, GitHub as the fallback, retried on a rate limit. A
+# copy from an earlier run for the same tag is used if every mirror fails:
+# the file at a tag does not change.
+if ! deps_fetch_kernel_file "$TAG" drivers/platform/x86/hp/hp-wmi.c "$WORK/hp-wmi.c.new"; then
+  if [ -s "$WORK/hp-wmi.c.$TAG" ]; then
+    echo "  every mirror failed; using the copy downloaded earlier for $TAG"
+    cp "$WORK/hp-wmi.c.$TAG" "$WORK/hp-wmi.c.new"
+  else
+    die "download failed from every mirror. Is the tag $TAG correct, and is the network up?"
+  fi
+fi
+cp "$WORK/hp-wmi.c.new" "$WORK/hp-wmi.c.$TAG"
+mv -f "$WORK/hp-wmi.c.new" "$WORK/hp-wmi.c"
 echo "  $(wc -l < "$WORK/hp-wmi.c") lines downloaded"
 
 # Is the downloaded source the same as the running kernel's? Compare against
@@ -181,7 +205,7 @@ EOF
 [ "$INSTALL" = 1 ] || exit 0
 
 say "6. DKMS registration"
-command -v dkms >/dev/null || die "dkms is missing. Install it: 'sudo pacman -S dkms'."
+deps_have dkms || deps_install dkms || die "dkms is missing and could not be installed."
 PKG=hp-wmi-8d24
 VER=$BASE
 DEST=/usr/src/$PKG-$VER

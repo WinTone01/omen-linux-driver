@@ -30,9 +30,10 @@ grep -q '^CONFIG_CC_IS_CLANG=y' "$BUILD/.config" 2>/dev/null && LLVM_ARGS=(LLVM=
 say "1. Mainline hp-wmi.c, with the series applied"
 rm -rf "$WORK"
 mkdir -p "$WORK/drivers/platform/x86/hp"
-curl -fsSL -o "$WORK/drivers/platform/x86/hp/hp-wmi.c" \
-  https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/hp/hp-wmi.c ||
-  die "download failed"
+# shellcheck source=../../lib/deps.sh
+. "$HERE/../../lib/deps.sh"
+deps_fetch_kernel_file master drivers/platform/x86/hp/hp-wmi.c \
+  "$WORK/drivers/platform/x86/hp/hp-wmi.c" || die "download failed from every mirror"
 for p in patches/0001-*.patch patches/0002-*.patch; do
   patch -d "$WORK" -p1 --quiet < "$p" || die "$p does not apply to master any more"
   echo "  applied $(basename "$p")"

@@ -122,19 +122,39 @@ check_hardware() {
 
 # ── dependencies ─────────────────────────────────────────────────────
 
-have() { command -v "$1" >/dev/null 2>&1; }
+# shellcheck source=lib/deps.sh
+. "$REPO/lib/deps.sh"
 
-pkg_manager() {
-    have pacman  && { printf 'pacman';  return; }
-    have apt-get && { printf 'apt';     return; }
-    have dnf     && { printf 'dnf';     return; }
-    have zypper  && { printf 'zypper';  return; }
-    printf 'unknown'
-}
+have() { deps_have "$1"; }
+pkg_manager() { deps_pm; }
 
 # Kernel headers for the running kernel, whatever they are called here.
 has_headers() {
     [[ -d "/lib/modules/$(uname -r)/build" ]]
+}
+
+# Finds what is missing and installs it with the distribution's package
+# manager, rather than printing the command and stopping. Only what cannot be
+# installed that way - an unknown package manager, a refused sudo - stops the
+# install.
+find_missing() {
+    missing=()
+    # rustup puts a cargo shim on PATH even with no toolchain installed, so
+    # finding cargo is not enough; it has to run. With rustup there, the fix
+    # is a toolchain, not a package that would conflict with rustup.
+    if ! have cargo; then
+        missing+=(rust)
+    elif ! cargo --version >/dev/null 2>&1 && ! have rustup; then
+        missing+=(rust)
+    fi
+    have dkms       || missing+=(dkms)
+    have make       || missing+=(toolchain)
+    have curl       || missing+=(curl)
+    have pkg-config || missing+=(pkg-config)
+    has_headers     || missing+=(headers)
+    if deps_kernel_is_clang; then
+        { have clang && have ld.lld; } || missing+=(clang)
+    fi
 }
 
 check_deps() {
@@ -142,38 +162,42 @@ check_deps() {
     pm=$(pkg_manager)
     info "distribution uses $pm"
 
-    # rustup puts a cargo shim on PATH even with no toolchain installed, so
-    # finding cargo is not enough; it has to run.
-    if ! have cargo; then
-        missing+=("rust")
-    elif ! cargo --version >/dev/null 2>&1; then
-        fail "cargo is on PATH but does not run"
-        if have rustup; then
-            info "rustup has no default toolchain; run: rustup default stable"
-        fi
-        exit 1
-    fi
-    have dkms  || missing+=("dkms")
-    have make  || missing+=("base-devel / build-essential")
-    has_headers || missing+=("kernel headers for $(uname -r)")
-
-    # The window needs a webview. The daemon and the CLI do not, so a missing
-    # webview narrows the install rather than stopping it.
-    if ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
-        warn "webkit2gtk-4.1 not found - the window will not build"
-        info "The daemon and omenctl do not need it; installing without the GUI."
-        BUILD_GUI=0
+    if have cargo && ! cargo --version >/dev/null 2>&1 && have rustup; then
+        info "rustup has no default toolchain; installing stable"
+        rustup default stable >/dev/null 2>&1 ||
+            die "rustup could not install a stable toolchain" "run: rustup default stable"
     fi
 
+    find_missing
     if (( ${#missing[@]} )); then
-        fail "missing: ${missing[*]}"
-        case $pm in
-            pacman) info "sudo pacman -S --needed base-devel dkms rust linux-headers webkit2gtk-4.1" ;;
-            apt)    info "sudo apt install build-essential dkms rustc cargo linux-headers-\$(uname -r) libwebkit2gtk-4.1-dev" ;;
-            dnf)    info "sudo dnf install @development-tools dkms rust cargo kernel-devel webkit2gtk4.1-devel" ;;
-            *)      info "install them with your package manager, then run this again" ;;
-        esac
-        exit 1
+        warn "missing: ${missing[*]} - installing"
+        (( CHECK_ONLY )) && { info "--check given; nothing installed"; exit 1; }
+        [[ $pm == unknown ]] &&
+            die "no known package manager here to install them with" \
+                "install ${missing[*]} yourself, then run this again"
+        deps_install "${missing[@]}" ||
+            die "installing ${missing[*]} failed" "see the package manager's output above"
+        hash -r
+        find_missing
+        if (( ${#missing[@]} )); then
+            die "still missing after installing: ${missing[*]}" \
+                "if it is the kernel headers: the kernel was probably updated - reboot and run this again"
+        fi
+    fi
+
+    # The window needs a webview. The daemon and the CLI do not, so a webview
+    # that cannot be installed narrows the install rather than stopping it.
+    if (( BUILD_GUI )) && ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+        if (( CHECK_ONLY )); then
+            warn "webkit2gtk-4.1 not found - it would be installed for the window"
+        else
+            info "webkit2gtk-4.1 not found - installing it for the window"
+            if ! deps_install webkit || ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+                warn "webkit2gtk-4.1 could not be installed - the window will not build"
+                info "The daemon and omenctl do not need it; installing without the GUI."
+                BUILD_GUI=0
+            fi
+        fi
     fi
     ok "everything needed to build is here"
 }
@@ -276,6 +300,20 @@ install_module() {
         else
             die "the RGB module failed to build"
         fi
+    fi
+
+    # modules-load.d loads it from the next boot on; until then the keyboard,
+    # the mux and Unleashed would be missing and omenctl doctor would say
+    # "not loaded" right after an install that reported success. A module
+    # that is already loaded is left alone: reloading it would blank the
+    # keyboard, and the new build is picked up at the next boot.
+    if [[ -d /sys/module/omen_kbd_rgb ]]; then
+        info "omen-kbd-rgb is already loaded; the new build takes over at the next boot"
+    elif sudo modprobe omen-kbd-rgb 2>/dev/null; then
+        ok "omen-kbd-rgb loaded"
+    else
+        warn "omen-kbd-rgb could not be loaded now; it loads at the next boot"
+        info "sudo modprobe omen-kbd-rgb    # and: sudo dmesg | grep omen"
     fi
 }
 

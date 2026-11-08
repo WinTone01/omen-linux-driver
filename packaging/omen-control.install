@@ -11,16 +11,14 @@ post_install() {
   record_machine
   cat <<'MSG'
 
-  omend is installed but not started. Before enabling it, make sure the
-  hp-wmi 8D24 patch is in place - without it there is no pwm1 and the
-  daemon will not start:
-
-      sudo bash /usr/share/doc/omen-control/../../../kernel/hp-wmi-8d24/verify.sh
-
-  Then:
+  If this was installed by install.sh, it starts omend next; nothing to do.
+  Installed on its own, omend is not started yet. It needs the hp-wmi 8D24
+  patch (kernel/hp-wmi-8d24/build-module.sh --install in the source tree) -
+  without it there is no pwm1 and the daemon will not start. Then:
 
       sudo systemctl enable --now omend
       sudo usermod -aG omen $USER      # then log out and back in
+      omenctl doctor
 
   The group only takes effect in a new login session, so a window opened
   from the current one will still be refused by the daemon.

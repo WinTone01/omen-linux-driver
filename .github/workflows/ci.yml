@@ -152,4 +152,4 @@ jobs:
       # way through. A quoting mistake in it is the most expensive kind of
       # bug this project can ship.
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - run: shellcheck install.sh packaging/install.sh packaging/omen-sleep.sh kernel/omen-kbd-rgb/verify.sh
+      - run: shellcheck -x install.sh lib/deps.sh packaging/install.sh packaging/omen-sleep.sh kernel/omen-kbd-rgb/verify.sh
