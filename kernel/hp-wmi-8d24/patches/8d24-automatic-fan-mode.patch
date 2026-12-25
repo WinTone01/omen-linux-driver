@@ -1,0 +1,70 @@
+From 19a378359c938d3437c7f55c2bded9b2399c667f Mon Sep 17 00:00:00 2001
+From: WinTone01 <WinTone01@proton.me>
+Date: Fri, 25 Dec 2026 12:00:00 +0300
+Subject: [PATCH] platform/x86: hp-wmi: Fix automatic fan mode on OMEN
+ 16-ap0xxx (8D24)
+
+On 8D24, returning the fans to automatic control with pwm1_enable=2 can
+leave them stopped under load. In one test they stayed at 0 RPM for 12
+seconds while the CPU went from 78.6 to 85.5 degrees C.
+
+The driver renews the firmware's user-defined state with command 0x10
+and then writes HP_FAN_SPEED_AUTOMATIC (0) as the setpoint through
+command 0x2E. While that state is in force, the EC takes 0 as a literal
+setpoint.
+
+EC register 0x63 counts down one per second from the 120 that 0x10 sets.
+With nothing renewing the state, the following was read when the count
+reached 0 (BIOS F.11, performance profile, under load):
+
+	EC 0x62        0x06 -> 0x00
+	EC 0x34/0x35   0x17/0x15 -> 0xff/0xff	(fan setpoints)
+	EC 0x95        0x31 -> 0x00		(thermal profile)
+
+So this firmware uses 0xff as its own automatic setpoint, and the
+performance profile is lost when the state times out. Writing 0xff to
+both setpoints through 0x2E under load took the fans from 1680/1520 RPM
+to 2414 RPM within four seconds. EC 0x95 kept 0x31, while EC 0x63 kept
+counting down.
+
+This is the behaviour described for board 8D2F, so use its
+omen_v1_legacy_ff_board_params: 0xff as the automatic setpoint, the
+periodic profile refresh, and no power limit refresh on power source
+changes.
+
+Fixes: d9fce5c6e06b ("platform/x86: hp-wmi: Add support for OMEN Gaming Laptop 16-ap0xxx (8D24)")
+Signed-off-by: WinTone01 <WinTone01@proton.me>
+---
+
+Notes:
+    Compile-tested only. The measurements above were made on 8D24 with other
+    builds of the driver (kernels 7.2.4 to 7.2.9), not with this patch.
+    
+    Depends on Megh Rana's series, which is not merged, for
+    omen_v1_legacy_ff_board_params:
+    https://lore.kernel.org/platform-driver-x86/20261210051943.20472-1-meghrana2007@gmail.com/
+    
+    That series does not apply to master (a79543c10b20) as posted: its
+    patch 1 is already there as commit 5850637bc959, and patches 2 to 4 have
+    context conflicts. This patch was prepared with patches 2-4 carried over.
+    It also follows "Skip the power limit refresh on OMEN 16-ap0xxx (8D24)".
+
+ drivers/platform/x86/hp/hp-wmi.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/platform/x86/hp/hp-wmi.c b/drivers/platform/x86/hp/hp-wmi.c
+index 4196fc4c3a80..e72f3465848e 100644
+--- a/drivers/platform/x86/hp/hp-wmi.c
++++ b/drivers/platform/x86/hp/hp-wmi.c
+@@ -425,7 +425,7 @@ static const struct dmi_system_id hp_wmi_feature_boards[] __initconst = {
+ 	},
+ 	{
+ 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8D24") },
+-		.driver_data = (void *)&omen_v1_legacy_no_pl_reset_board_params,
++		.driver_data = (void *)&omen_v1_legacy_ff_board_params,
+ 	},
+ 	{
+ 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8D26") },
+-- 
+2.56.1
+

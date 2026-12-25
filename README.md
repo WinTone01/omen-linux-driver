@@ -205,7 +205,7 @@ flowchart TD
 
 | Layer | Where | Why there |
 |---|---|---|
-| Fan + thermal profiles | upstream `hp-wmi` (8D24 patch) | in-tree, zero maintenance, standard `hwmon` |
+| Fan + thermal profiles | upstream `hp-wmi` (8D24 is in mainline from 7.5; the fan fixes are not yet) | in-tree, zero maintenance, standard `hwmon` |
 | RGB keyboard + graphics mux | `omen-kbd-rgb` | coexists with `hp-wmi`, no blacklist needed |
 | Curve, automation, CLI, window | userspace | standard sysfs, survives kernel upgrades |
 
@@ -368,7 +368,9 @@ The prediction held: a one-line addition to the DMI table (`8D24` →
 confirming the Windows measurement through a completely different path.
 
 → [`docs/research/phase2-plan.md`](docs/research/phase2-plan.md) ·
-the patch is [checkpatch-clean](kernel/hp-wmi-8d24/patches/) and ready to send upstream.
+the board entry has since been merged upstream for 7.5 (`d9fce5c6e06b`, by Kuntay
+Keskin). The fan fixes are not upstream yet; the plan is to build on Megh Rana's
+pending series → [`kernel/hp-wmi-8d24/patches`](kernel/hp-wmi-8d24/patches/).
 
 </details>
 

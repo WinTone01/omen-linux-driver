@@ -1,49 +1,68 @@
 # Upstream submission
 
-A two-patch series against `torvalds/linux` master, with a cover letter
-(`0000-cover-letter.patch`):
+State on 2026-12-25, against `torvalds/linux` master `a79543c10b20`:
 
-1. **`0001-…-Add-OMEN-16-ap0xxx-8D24-board.patch`** adds this machine's
-   board to `hp_wmi_feature_boards[]`. Four lines. `checkpatch.pl --strict`
-   reports 0 errors and 0 checks. The two remaining warnings are "Unknown
-   commit id", which checkpatch gives for any commit reference when run
-   outside a kernel tree; both hashes were checked against the real history.
-2. **`0002-…-Fix-automatic-fan-mode-on-omen_v….patch`** makes
-   `pwm1_enable = 2` hand the fans to the EC on `omen_v1_legacy` boards,
-   instead of stopping them for up to two minutes. The setpoint written on
-   return to automatic becomes a per-board parameter (`0xff` for these
-   boards, the firmware's own value), and the keep-alive keeps running in
-   automatic so the thermal profile survives. `checkpatch.pl --strict`:
-   clean. The measurements behind it are in
+* **The board entry is upstream.** Kuntay Keskin's `d9fce5c6e06b` added 8D24
+  with `omen_v1_legacy_board_params`. It was merged for 7.5 and is tagged for
+  stable.
+* **The automatic fan mode is not.** Megh Rana's pending series for board 8D2F
+  adds the mechanisms 8D24 needs: `0xff` as the automatic setpoint and a
+  periodic profile refresh. 8D24 goes on top of that series instead of
+  competing with it.
+
+## The patches to send
+
+Neither has been sent, and neither has been run on the laptop yet.
+
+1. **[`8d24-no-power-limit-reset.patch`](8d24-no-power-limit-reset.patch)**
+   applies to master on its own. In performance, hp-wmi answers a change of
+   power source by writing 0 to PL1 and PL2, which 8D24's firmware stores as
+   is. The flag that skips this (`no_power_limit_reset`, `5850637bc959`) is in
+   master, but 8D24's entry does not set it. The patch does.
+2. **[`8d24-automatic-fan-mode.patch`](8d24-automatic-fan-mode.patch)** depends
+   on
+   [Megh Rana's series](https://lore.kernel.org/platform-driver-x86/20261210051943.20472-1-meghrana2007@gmail.com/)
+   and on patch 1. It moves 8D24 to that series'
+   `omen_v1_legacy_ff_board_params`. The measurements behind it are in
    [`docs/research/ec-handover.md`](../../../docs/research/ec-handover.md).
-   This is the upstream form of what `../fix-auto.sh` does to this
-   project's own build.
 
-Checked on 2026-10-09: 8D24 is still not in master, and the series applies
-to it cleanly.
+Both pass `checkpatch.pl --strict` and compile without warnings against the
+7.3.9 headers, with two helpers that only 7.5 has stubbed.
 
-## Before sending: compile 0002 on the machine
+The series does not apply to master as posted: its patch 1 is already there in
+another form, and patches 2 to 4 have context conflicts. Patch 2 was checked
+on patches 2 to 4 carried over by hand, with their added and removed lines
+unchanged. Check it again on the version that gets merged.
 
-`fix-auto.sh` has been run on this machine, but the upstream form of the
-same change had only been compiled in isolation when it was written. Build
-and try it first:
+## The older series, kept as a record
 
-```bash
-bash kernel/hp-wmi-8d24/check-series.sh          # fetch master, apply, build
-bash kernel/hp-wmi-8d24/check-series.sh --load   # also load it and test auto
-```
+`0000`, `0001` and `0002` are not to be sent.
 
-## Before sending: the Signed-off-by needs a real name
+* **`0001`** (the board entry) is superseded by `d9fce5c6e06b`.
+* **`0002`** (automatic fan mode for all `omen_v1_legacy` boards) no longer
+  applies to master and overlaps Megh Rana's series.
 
-```
-Signed-off-by: WinTone <mertbay295@gmail.com>
-```
+`../check-series.sh` builds these two on master, so it stops at them now. The
+module that `install.sh` builds does not use any file in this directory: it
+comes from `../add-board.sh` and `../fix-auto.sh`.
 
-The kernel's Developer's Certificate of Origin requires a **real legal
-name**, not a handle or a pseudonym — `Documentation/process/submitting-patches.rst`
-is explicit about it, and maintainers do bounce patches over this. Edit the
-`Signed-off-by:` line and the `From:` header before sending, or the patch
-will not be applied no matter how good it is.
+## Before sending
+
+* **Run both patches on the laptop.** Patch 1: change the power source in
+  performance and read PL1. Patch 2: `pwm1_enable = 2` under load, then
+  performance for more than 120 s, reading EC `0x95`. Then replace "Compile-tested
+  only" in the notes with the result.
+* **Check two things the series changes.** It does not refresh the balanced
+  profile, so EC `0x95` should still fall to 0 there after 120 s in automatic;
+  what that costs on 8D24 has not been measured. And its refresh rewrites the
+  profile hp-wmi knows, so it may end the Unleashed mode (`0x04`) that
+  `omen-kbd-rgb` sets.
+* **Read the changes and own them.** `Signed-off-by` certifies the Developer's
+  Certificate of Origin. `submitting-patches.rst` asks for a known identity,
+  not an anonymous one.
+* **Say which tools helped.** `Documentation/process/generated-content.rst`
+  asks for that in the changelog or cover letter when a tool, an AI assistant
+  included, wrote a meaningful part of the change or its text.
 
 ## Where it goes
 
@@ -58,38 +77,23 @@ From `MAINTAINERS`, X86 PLATFORM DRIVERS:
 
 Run `scripts/get_maintainer.pl` against the patch in a real kernel tree
 before sending — the list above was read out of `MAINTAINERS` by hand and
-may have moved.
-
-```bash
-git send-email --to=hansg@kernel.org \
-               --to=ilpo.jarvinen@linux.intel.com \
-               --cc=platform-driver-x86@vger.kernel.org \
-               --cc=linux-kernel@vger.kernel.org \
-               0000-cover-letter.patch 0001-*.patch 0002-*.patch
-```
-
-The `Signed-off-by` and `From:` lines in all three files need the real
-name, as above.
-
-Its two siblings went in the same way, so the precedent is good:
-`0aab31d47c2e` (8D26) and `56b7981c6f21` (8E35).
+may have moved. Patch 2 should also go to Megh Rana.
 
 ## Two findings worth reporting separately
 
-Neither belongs in this patch — it is a four-line board addition and should
-stay that way — but both affect other people's machines, and neither is
-written down anywhere upstream.
+Written before the patches above existed. Both affect other people's machines.
 
 ### `HP_FAN_SPEED_AUTOMATIC` does not hand the fans back
 
-**Superseded by 0002.** The mechanism has since been measured and the fix
-written, so this goes upstream as a patch, not a report. What follows is
-kept as the record of what was known before.
+**Superseded by `8d24-automatic-fan-mode.patch`.** The mechanism has since been
+measured, and Megh Rana reported the same on 8D2F, so this goes upstream as a
+patch, not a report. What follows is kept as the record of what was known
+before.
 
-A ready-to-send report is in
+The report prepared at the time is in
 [`report-pwm1-enable-auto.txt`](report-pwm1-enable-auto.txt): headers, the
 measurements, how to reproduce, and the two questions only a sibling board
-can answer. Put your real name at the bottom and send it as plain text.
+can answer.
 
 `hp_wmi_fan_speed_reset()` writes a speed of 0 on the way back to automatic,
 and the constant's name says that reverts to firmware control. On this board

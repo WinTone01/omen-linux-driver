@@ -1,0 +1,61 @@
+From 1903df85107089911a5a607d190d8d1646df1fd3 Mon Sep 17 00:00:00 2001
+From: WinTone01 <WinTone01@proton.me>
+Date: Fri, 25 Dec 2026 12:00:00 +0300
+Subject: [PATCH] platform/x86: hp-wmi: Skip the power limit refresh on OMEN
+ 16-ap0xxx (8D24)
+
+When the power source changes while the performance profile is active,
+victus_s_powersource_event() sends SET_POWER_LIMITS (0x29) with PL1 and
+PL2 set to HP_POWER_LIMIT_DEFAULT (0). Boards whose firmware takes that
+0 literally can opt out with no_power_limit_reset, but 8D24 was added
+with omen_v1_legacy_board_params, which does not set it.
+
+In the 8D24 DSDT (BIOS F.11) the handler, GM29, only treats 0xff as "no
+change". Any other value, 0 included, is stored as is in the EC fields
+OSPT (0x38) and OSPL (0x37):
+
+	Local1 = DerefOf (Local0 [One])
+	If ((Local1 != 0xFF))
+	{
+		^^PCI0.SBRG.EC0.OSPL = Local1
+	}
+
+OSPL is the CPU power limit in watts. It reads 60 in the performance
+profile, where the package draws 60 W under an all-core load. After
+writing 71 through SET_POWER_LIMITS, the package drew 71 W. The value
+stayed in force across later profile changes, so selecting a profile
+again did not restore the limit.
+
+The effect of writing 0 has not been measured on this board. On 88D2 it
+held the CPU at 399 MHz under load, see commit 5850637bc959
+("platform/x86: hp-wmi: Allow boards to skip the power limit refresh").
+
+Use omen_v1_legacy_no_pl_reset_board_params for 8D24.
+
+Fixes: d9fce5c6e06b ("platform/x86: hp-wmi: Add support for OMEN Gaming Laptop 16-ap0xxx (8D24)")
+Signed-off-by: WinTone01 <WinTone01@proton.me>
+---
+
+Notes:
+    Compile-tested only. The measurements above were made on 8D24 with other
+    builds of the driver (kernels 7.2.4 to 7.2.9).
+
+ drivers/platform/x86/hp/hp-wmi.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/platform/x86/hp/hp-wmi.c b/drivers/platform/x86/hp/hp-wmi.c
+index 2c242b121036..eaad48e32492 100644
+--- a/drivers/platform/x86/hp/hp-wmi.c
++++ b/drivers/platform/x86/hp/hp-wmi.c
+@@ -388,7 +388,7 @@ static const struct dmi_system_id hp_wmi_feature_boards[] __initconst = {
+ 	},
+ 	{
+ 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8D24") },
+-		.driver_data = (void *)&omen_v1_legacy_board_params,
++		.driver_data = (void *)&omen_v1_legacy_no_pl_reset_board_params,
+ 	},
+ 	{
+ 		.matches = { DMI_MATCH(DMI_BOARD_NAME, "8D26") },
+-- 
+2.56.1
+
