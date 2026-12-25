@@ -38,8 +38,10 @@ else
   no "/sys/devices/platform/hp-wmi is missing"
 fi
 REV=$(cat /sys/module/hp_wmi/parameters/omen_fixes 2>/dev/null || echo 0)
-if [ "$REV" -ge 2 ]; then
-  ok "8D24 changes, revision $REV: automatic hands over, pwm 0 stops the fans, no 0 W PL1, Unleashed reads as performance"
+if [ "$REV" -ge 3 ]; then
+  ok "8D24 changes, revision $REV: automatic hands over, pwm 0 stops the fans, no 0 W PL1, Unleashed reads as performance, Fn+P reaches Unleashed"
+elif [ "$REV" = 2 ]; then
+  no "an older build: everything but Fn+P to Unleashed - ./install.sh rebuilds it"
 elif [ -e /sys/module/hp_wmi/parameters/firmware_auto ]; then
   no "an older build (automatic-mode fix only) - ./install.sh rebuilds it"
 else

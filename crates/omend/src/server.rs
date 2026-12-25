@@ -25,6 +25,9 @@ const SAMPLE_MAX: usize = 900;
 /// How long a synchronous mode change waits for a loop iteration.
 const APPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a client may take to send its request, or to read the reply.
+const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Creates the socket and moves the listener onto a background thread.
 pub fn spawn(shared: Shared, config_path: PathBuf) -> Result<()> {
     let owned = socket_path();
@@ -109,6 +112,10 @@ fn omen_group_gid() -> Option<u32> {
 }
 
 fn handle(stream: UnixStream, shared: &Shared, config_path: &Path) -> Result<()> {
+    // One client is served at a time, so one that connects and says nothing
+    // would lock everybody else out.
+    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
     let reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
 
@@ -144,7 +151,29 @@ fn handle(stream: UnixStream, shared: &Shared, config_path: &Path) -> Result<()>
     Ok(())
 }
 
+/// Whether a request may be served under --dry-run: the ones that only read,
+/// and the ones the loop acts on - it writes nothing itself then. Everything
+/// else writes the hardware or the configuration file from this thread.
+fn harmless(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Status
+            | Request::OmenKeyPresses
+            | Request::History { .. }
+            | Request::Samples { .. }
+            | Request::SetMode(_)
+            | Request::CleanFans { .. }
+            | Request::GameMode { .. }
+            | Request::Reload
+    )
+}
+
 fn dispatch(req: Request, shared: &Shared, config_path: &Path) -> Response {
+    if crate::shared::dry_run() && !harmless(&req) {
+        return Response::Error {
+            message: "omend is running with --dry-run and writes nothing".into(),
+        };
+    }
     match req {
         Request::Status => Response::Ok(Box::new(shared.snapshot())),
         Request::OmenKeyPresses => Response::Presses {
@@ -223,7 +252,10 @@ fn dispatch(req: Request, shared: &Shared, config_path: &Path) -> Response {
                     }
                 }
             }
-            crate::shared::note_profile_asked();
+            // Only when it is a change: see forget_profile_asked.
+            if pp.get().ok().as_deref() != Some(profile.as_str()) {
+                crate::shared::note_profile_asked();
+            }
             match pp.set(&profile) {
                 Ok(()) => {
                     info!("profile -> {profile}");
@@ -231,9 +263,12 @@ fn dispatch(req: Request, shared: &Shared, config_path: &Path) -> Response {
                         message: format!("profile {profile}"),
                     }
                 }
-                Err(e) => Response::Error {
-                    message: e.to_string(),
-                },
+                Err(e) => {
+                    crate::shared::forget_profile_asked();
+                    Response::Error {
+                        message: e.to_string(),
+                    }
+                }
             }
         }
 
@@ -244,6 +279,15 @@ fn dispatch(req: Request, shared: &Shared, config_path: &Path) -> Response {
                 spec.interpolation
             );
             write_curve(config_path, shared, Some(spec))
+        }
+
+        Request::SetSourceCurve { source, points } => {
+            info!(
+                "request: {} curve -> {} points",
+                source.as_str(),
+                points.len()
+            );
+            write_source_curve(config_path, shared, source, points)
         }
 
         Request::ResetCurve => {
@@ -651,7 +695,7 @@ fn dispatch(req: Request, shared: &Shared, config_path: &Path) -> Response {
         }
 
         Request::SetPower(power) => {
-            if let Err(e) = power.check() {
+            if let Err(e) = power.check(omen_core::limits::board()) {
                 return Response::Error { message: e };
             }
             info!("request: power settings {power:?}");
@@ -710,10 +754,11 @@ fn dispatch(req: Request, shared: &Shared, config_path: &Path) -> Response {
         Request::SetAutomationSwitches {
             game_performance,
             weak_adapter_is_battery,
+            eco_refresh_hz,
         } => {
             info!(
                 "request: game performance {game_performance:?}, weak adapter as battery \
-                 {weak_adapter_is_battery:?}"
+                 {weak_adapter_is_battery:?}, low-power refresh rate {eco_refresh_hz:?}"
             );
             edit_config(config_path, shared, "automatic switches saved", |cfg| {
                 if let Some(on) = game_performance {
@@ -721,6 +766,9 @@ fn dispatch(req: Request, shared: &Shared, config_path: &Path) -> Response {
                 }
                 if let Some(on) = weak_adapter_is_battery {
                     cfg.automation.weak_adapter_is_battery = on;
+                }
+                if let Some(hz) = eco_refresh_hz {
+                    cfg.automation.eco_refresh_hz = (hz != 0).then_some(hz);
                 }
             })
         }
@@ -783,6 +831,70 @@ fn no_fan_here() -> Option<String> {
     ))
 }
 
+/// A drawn curve held to the Hub's lower bounds, and whether that changed it.
+/// The curves that ship with this project pass as they are.
+fn fit_curve(
+    points: Vec<curve::Point>,
+    interpolation: curve::Interpolation,
+    hot_from: f32,
+    fan: &omen_core::config::FanConfig,
+) -> omen_core::error::Result<(Vec<curve::Point>, bool)> {
+    let drawn = curve::Curve::with_interpolation(points, interpolation)?;
+    if curve::is_built_in(drawn.points()) {
+        return Ok((drawn.points().to_vec(), false));
+    }
+    let raised = curve::raise_to_floor(&drawn, hot_from, fan.min_rpm, fan.max_rpm)?;
+    let changed = raised.points() != drawn.points();
+    Ok((raised.points().to_vec(), changed))
+}
+
+/// Said when [`fit_curve`] changed something.
+fn raised_note(hot_from: f32, fan: &omen_core::config::FanConfig) -> String {
+    format!(
+        "; raised to at least {} RPM from {hot_from:.0} C up and {} RPM below",
+        curve::HOT_FLOOR_RPM.min(fan.max_rpm),
+        fan.min_rpm
+    )
+}
+
+/// Saves the GPU's or the palm rest's own curve, or with no points drops it.
+fn write_source_curve(
+    config_path: &Path,
+    shared: &Shared,
+    source: curve::Source,
+    points: Vec<curve::Point>,
+) -> Response {
+    let name = source.as_str();
+    let error = |e: omen_core::error::Error| Response::Error {
+        message: e.to_string(),
+    };
+    let cfg = match Config::load(config_path) {
+        Ok(cfg) => cfg,
+        Err(e) => return error(e),
+    };
+    let (points, message) = if points.is_empty() {
+        (points, format!("the {name} has no curve of its own"))
+    } else {
+        let hot_from = source.hot_from_c();
+        match fit_curve(points, cfg.fan.interpolation, hot_from, &cfg.fan) {
+            Ok((points, raised)) => {
+                let note = if raised {
+                    raised_note(hot_from, &cfg.fan)
+                } else {
+                    String::new()
+                };
+                let message = format!("{name} curve saved ({} points){note}", points.len());
+                (points, message)
+            }
+            Err(e) => return error(e),
+        }
+    };
+    edit_config(config_path, shared, &message, |cfg| match source {
+        curve::Source::Gpu => cfg.fan.gpu_curve = points,
+        curve::Source::Surface => cfg.fan.surface_curve = points,
+    })
+}
+
 /// Validates a curve, writes it to the config file and asks the loop to
 /// re-read it.
 ///
@@ -804,9 +916,23 @@ fn write_curve(config_path: &Path, shared: &Shared, spec: Option<CurveSpec>) -> 
         }
     };
 
+    let mut note = String::new();
     match &spec {
         Some(spec) => {
-            cfg.fan.curve = spec.points.clone();
+            let hot_from = curve::HOT_FROM_C;
+            match fit_curve(spec.points.clone(), spec.interpolation, hot_from, &cfg.fan) {
+                Ok((points, raised)) => {
+                    if raised {
+                        note = raised_note(hot_from, &cfg.fan);
+                    }
+                    cfg.fan.curve = points;
+                }
+                Err(e) => {
+                    return Response::Error {
+                        message: e.to_string(),
+                    }
+                }
+            }
             cfg.fan.interpolation = spec.interpolation;
         }
         None => cfg.fan.curve.clear(),
@@ -824,12 +950,12 @@ fn write_curve(config_path: &Path, shared: &Shared, spec: Option<CurveSpec>) -> 
     shared.request_reload_sync(APPLY_TIMEOUT);
 
     let points = match &spec {
-        Some(spec) => spec.points.len(),
+        Some(_) => cfg.fan.curve.len(),
         None => curve::default_curve().points().len(),
     };
     Response::Done {
         message: format!(
-            "curve saved to {} ({points} points){}",
+            "curve saved to {} ({points} points){}{note}",
             config_path.display(),
             if spec.is_none() { ", built-in" } else { "" }
         ),

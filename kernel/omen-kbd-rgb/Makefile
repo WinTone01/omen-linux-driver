@@ -18,11 +18,18 @@ clean:
 VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' dkms.conf)
 DKMS_SRC := /usr/src/omen-kbd-rgb-$(VERSION)
 
+# 'dkms remove' wants the version named, so every registered one is read from
+# its own list. Without it the removal failed, and an install of the same
+# version then put the module built from the old source back in place.
+DKMS_DROP = dkms status -m omen-kbd-rgb 2>/dev/null | \
+	sed -n 's|^omen-kbd-rgb[/,] *\([^,: ]*\).*|\1|p' | sort -u | \
+	while read -r v; do dkms remove -m omen-kbd-rgb -v "$$v" --all; done
+
 # Any version already registered goes first: left in place, DKMS would
 # rebuild it next to this one on every kernel update, and which of the two
 # gets loaded would be down to directory order.
 dkms-install:
-	-dkms remove -m omen-kbd-rgb --all 2>/dev/null
+	-$(DKMS_DROP)
 	find /usr/src -maxdepth 1 -name 'omen-kbd-rgb-*' ! -name 'omen-kbd-rgb-$(VERSION)' -exec rm -rf {} +
 	install -Dm644 omen-kbd-rgb.c $(DKMS_SRC)/omen-kbd-rgb.c
 	install -Dm644 Kbuild         $(DKMS_SRC)/Kbuild
@@ -36,7 +43,7 @@ dkms-install:
 	modprobe omen-kbd-rgb
 
 dkms-remove:
-	dkms remove -m omen-kbd-rgb --all || true
+	-$(DKMS_DROP)
 	rm -rf /usr/src/omen-kbd-rgb-* /usr/lib/modules-load.d/omen-kbd-rgb.conf
 
 .PHONY: all clean dkms-install dkms-remove

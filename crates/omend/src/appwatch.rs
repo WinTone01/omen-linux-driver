@@ -38,15 +38,13 @@ impl AppWatch {
         self.inner.applied_profile()
     }
 
-    /// See [`Takeover::inherit_previous`].
-    pub fn inherit_previous(&mut self, other: &Takeover) {
-        self.inner.inherit_previous(other);
-    }
-
-    /// One scan. `mode` is the daemon's current fan mode.
-    pub fn poll(&mut self, profiles: &[AppProfile], mode: ControlMode) -> Actions {
+    /// One scan: the configured program that is running, if one is.
+    pub fn scan(profiles: &[AppProfile]) -> Option<(String, Want)> {
+        if profiles.is_empty() {
+            return None;
+        }
         let running = apps::running_processes();
-        let matched = apps::active(profiles, &running).map(|p| {
+        apps::active(profiles, &running).map(|p| {
             (
                 p.process.clone(),
                 Want {
@@ -55,7 +53,16 @@ impl AppWatch {
                     curve: p.curve.clone(),
                 },
             )
-        });
-        self.inner.poll(matched, mode)
+        })
+    }
+
+    /// Acts on what [`AppWatch::scan`] found.
+    pub fn poll(
+        &mut self,
+        matched: Option<(String, Want)>,
+        mode: ControlMode,
+        curve: Option<&str>,
+    ) -> Actions {
+        self.inner.poll(matched, mode, curve)
     }
 }

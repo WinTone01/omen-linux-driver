@@ -203,15 +203,21 @@ static_assert(ARRAY_SIZE(zone_slot) == ZONE_COUNT,
  * The firmware steps the backlight through bright, dim and off on that key
  * by itself (see LBRT above). Any WMI
  * event it raises goes to hp-wmi, which owns the event GUID and drops
- * HPWMI_BACKLIT_KB_BRIGHTNESS, so this driver cannot hear it. Asking LM04 is
- * one EC read, cheap enough at this rate, and it is what lets the LED class
- * report the change through brightness_hw_changed so the desktop's OSD
- * follows.
+ * HPWMI_BACKLIT_KB_BRIGHTNESS, so this driver cannot hear it. Looking is what
+ * lets the LED class report the change through brightness_hw_changed so the
+ * desktop's OSD follows.
+ *
+ * Asking is an ACPI call (LM04), so it is not done more often than this. On
+ * the boards whose EC RAM is mapped, LBRT itself is read instead - one bus
+ * read, no ACPI - and that is done every H2RA_POLL_MS, so the OSD comes up
+ * with the key press rather than up to two seconds after it.
  */
+#define H2RA_POLL_MS		250
+
 static unsigned int poll_ms = 2000;
 module_param(poll_ms, uint, 0444);
 MODULE_PARM_DESC(poll_ms,
-		 "How often to check whether Fn+F4 switched the backlight, in ms (0 = never)");
+		 "How often to check whether Fn+F4 switched the backlight, in ms (0 = never; 8D24 and 8E35 check at least every 250)");
 
 struct bios_args {
 	u32 signature;
@@ -399,23 +405,26 @@ static int omen_wmi_query(int query, void *buffer, int insize, int outsize)
 /* --- the backlight switch (LBRT) --- */
 
 /* The firmware's level, 0-100, from LBRT: 0 whenever the switch is off. */
+static u8 omen_lbrt_level(u8 lbrt)
+{
+	u8 level = lbrt & LBRT_LEVEL;
+
+	if (!(lbrt & LBRT_ON))
+		return 0;
+	/* On with no level lights at full - seen when 0x80 was written. */
+	return level ? min_t(u8, level, BRIGHTNESS_MAX) : BRIGHTNESS_MAX;
+}
+
 static int omen_backlight_read(u8 *hw)
 {
 	u32 data = 0;
-	u8 level;
 	int ret;
 
 	ret = omen_wmi_query(LIGHTING_BRIGHT_GET, &data, sizeof(data),
 			     sizeof(data));
 	if (ret)
 		return ret;
-	if (!(data & LBRT_ON)) {
-		*hw = 0;
-		return 0;
-	}
-	/* On with no level lights at full - seen when 0x80 was written. */
-	level = data & LBRT_LEVEL;
-	*hw = level ? min_t(u8, level, BRIGHTNESS_MAX) : BRIGHTNESS_MAX;
+	*hw = omen_lbrt_level(data);
 	return 0;
 }
 
@@ -569,6 +578,33 @@ static enum led_brightness omen_bl_get(struct led_classdev *cdev)
 	return omen_shown(rgb);
 }
 
+/*
+ * LBRT in the mapped EC RAM: the DSDT declares it at 0xEFC, after BRGB, on
+ * 8D24 and 8E35 alike, and LM04 returns that byte and nothing else.
+ */
+#define H2RA_LBRT	0x1c	/* from H2RA_LIGHTING */
+
+/* LBRT for the poll: from the mapped RAM where there is one, else LM04. */
+static int omen_backlight_peek(struct omen_rgb *rgb, u8 *hw)
+{
+	u8 lbrt;
+
+	if (!rgb->h2ra)
+		return omen_backlight_read(hw);
+
+	lbrt = readb(rgb->h2ra + H2RA_LBRT);
+	/* What a window that does not answer reads as; never a real value. */
+	if (lbrt == 0xff)
+		return -EIO;
+	*hw = omen_lbrt_level(lbrt);
+	return 0;
+}
+
+static unsigned long omen_poll_delay(const struct omen_rgb *rgb)
+{
+	return msecs_to_jiffies(rgb->h2ra ? min(poll_ms, H2RA_POLL_MS) : poll_ms);
+}
+
 static void omen_poll_work(struct work_struct *work)
 {
 	struct omen_rgb *rgb = container_of(to_delayed_work(work),
@@ -579,7 +615,7 @@ static void omen_poll_work(struct work_struct *work)
 
 	/* Any step of Fn+F4's cycle, the dim one included. */
 	scoped_guard(mutex, &rgb->lock) {
-		if (!omen_backlight_read(&hw) && hw != rgb->hw) {
+		if (!omen_backlight_peek(rgb, &hw) && hw != rgb->hw) {
 			rgb->hw = hw;
 			now = omen_shown(rgb);
 			changed = true;
@@ -589,7 +625,7 @@ static void omen_poll_work(struct work_struct *work)
 	if (changed)
 		led_classdev_notify_brightness_hw_changed(&rgb->kbd_bl, now);
 
-	schedule_delayed_work(&rgb->poll_work, msecs_to_jiffies(poll_ms));
+	schedule_delayed_work(&rgb->poll_work, omen_poll_delay(rgb));
 }
 
 /*
@@ -1144,7 +1180,7 @@ static bool omen_nvidia_gpu_present(void)
 
 /*
  * The range the kernel accepts. Wider than HP's own (PL1 25-71 W, shared
- * limit 45-65 W on this board), which omend enforces: this is the line past
+ * limit 45-65 W on 8D24; 45-80 and 45-72 on 8E35), which omend enforces: this is the line past
  * which a number is a mistake rather than a preference.
  */
 #define PL1_MIN_W		10
@@ -1719,8 +1755,6 @@ static void omen_debugfs_init(struct omen_rgb *rgb)
 				   &fan_bios_fops);
 	debugfs_create_file_unsafe("fan_setpoint_auto", 0200, rgb->debugfs, rgb,
 				   &fan_setpoint_auto_fops);
-	rgb->h2ra = devm_ioremap(rgb->dev, H2RA_BASE + H2RA_LIGHTING,
-				 H2RA_DUMP_LEN);
 	if (rgb->h2ra)
 		debugfs_create_file("lighting_regs", 0400, rgb->debugfs, rgb,
 				    &lighting_regs_fops);
@@ -1847,7 +1881,7 @@ static int omen_lighting_probe(struct omen_rgb *rgb)
 		return ret;
 
 	if (poll_ms)
-		schedule_delayed_work(&rgb->poll_work, msecs_to_jiffies(poll_ms));
+		schedule_delayed_work(&rgb->poll_work, omen_poll_delay(rgb));
 
 	dev_info(dev, "%d-zone RGB keyboard ready\n", ZONE_COUNT);
 	return 0;
@@ -1869,9 +1903,13 @@ static int omen_rgb_probe(struct platform_device *pdev)
 		return ret;
 	platform_set_drvdata(pdev, rgb);
 
-	if (dmi_check_system(omen_h2ra_boards))
+	/* Neither is fatal: the tachometers and the poll fall back to WMI. */
+	if (dmi_check_system(omen_h2ra_boards)) {
 		rgb->fans = devm_ioremap(dev, H2RA_BASE + H2RA_FANS,
 					 H2RA_FANS_LEN);
+		rgb->h2ra = devm_ioremap(dev, H2RA_BASE + H2RA_LIGHTING,
+					 H2RA_DUMP_LEN);
+	}
 
 	if (omen_has_dgpu_temp || omen_has_surface_temp || rgb->fans) {
 		struct device *hwmon;
@@ -1905,7 +1943,7 @@ static int omen_rgb_suspend(struct device *dev)
 	cancel_delayed_work_sync(&rgb->poll_work);
 	flush_delayed_work(&rgb->zone_work);
 
-	/* Asked now, not taken from the poll, which can be two seconds old. */
+	/* Asked now, not taken from the poll, which can be poll_ms old. */
 	scoped_guard(mutex, &rgb->lock) {
 		u8 hw;
 

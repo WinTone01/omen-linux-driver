@@ -2,8 +2,9 @@
 //!
 //! The curve in curve.rs is the Hub's *custom curve* table - the starting
 //! point it offers someone who turns custom curves on. What the Hub runs
-//! otherwise is this, read out of the platform configuration it ships for the
-//! chassis (docs/research/hub-gap.md):
+//! otherwise is this, read out of the platform configurations it ships for the
+//! chassis (docs/research/hub-gap.md) - one for board 8D24 (Strix Point), one
+//! for 8E35 (Dragon Range), the same algorithm with different tables:
 //!
 //! * **Three sources, three tables.** CPU, discrete GPU and the palm rest
 //!   (the "IR" sensor) each have their own table, and the fans follow
@@ -16,7 +17,8 @@
 //!   spin the fans up, a sustained load does. The GPU and the palm rest are
 //!   slow by nature and are used as they are.
 //! * **One table set per mode.** Balanced (and low-power) share the default
-//!   set, which keeps the fans stopped until the smoothed CPU reaches 68 °C;
+//!   set, which keeps the fans stopped until the smoothed CPU reaches 68 °C
+//!   (58 on 8E35);
 //!   performance and Unleashed start earlier and go higher.
 //!
 //! Speeds are in hundreds of RPM, as the EC takes them. 0 is "fans off", the
@@ -43,8 +45,9 @@ pub struct TableSet {
     pub cpu: Table,
     pub gpu: Table,
     pub surface: Table,
-    /// The average's weight on a new reading, per second, when the CPU is
-    /// warmer than the average and when it is cooler.
+    /// The average's weight on a new reading, per pass of the Hub's loop
+    /// ([`PASS_SECS`]), when the CPU is warmer than the average and when it
+    /// is cooler.
     pub rise: f32,
     pub fall: f32,
     /// Whether the Hub's idle state applies: in every mode but performance
@@ -122,17 +125,108 @@ pub const UNLEASHED: TableSet = TableSet {
     idles: false,
 };
 
-/// The set the Hub uses for a profile.
-pub fn for_profile(profile: Option<&str>) -> &'static TableSet {
-    match profile {
-        Some("performance") => &PERFORMANCE,
-        Some(crate::limits::UNLEASHED) => &UNLEASHED,
-        _ => &DEFAULT,
+/// 8E35's `SwFanControlCustomDefault`. The average's weights are the same on
+/// both boards in every set, and so are the GPU's edges here.
+pub const DEFAULT_8E35: TableSet = TableSet {
+    cpu: Table {
+        up: &[58, 60, 68, 74, 77, 80, 92, 94, 97],
+        down: &[0, 51, 54, 63, 69, 72, 75, 83, 88],
+        speed: &[0, 19, 21, 23, 25, 28, 29, 32, 32],
+    },
+    gpu: Table {
+        speed: &[0, 19, 21, 23, 25, 28, 29, 32, 32],
+        ..DEFAULT.gpu
+    },
+    surface: Table {
+        up: &[37, 38, 39, 40, 41, 46],
+        down: &[],
+        speed: &[0, 19, 21, 23, 25, 28],
+    },
+    ..DEFAULT
+};
+
+/// 8E35's `SwFanControlCustomPerformance`.
+pub const PERFORMANCE_8E35: TableSet = TableSet {
+    cpu: Table {
+        up: &[60, 66, 68, 70, 72, 76, 82, 90, 100],
+        down: &[0, 53, 59, 63, 65, 67, 74, 80, 87],
+        speed: &[19, 21, 23, 25, 28, 32, 36, 41, 41],
+    },
+    gpu: Table {
+        up: &[58, 62, 64, 66, 68, 70, 72, 78, 87],
+        down: &[49, 56, 58, 60, 61, 63, 65, 67, 76],
+        speed: &[19, 21, 23, 25, 28, 32, 36, 41, 41],
+    },
+    surface: Table {
+        speed: &[19, 21, 23, 25, 28, 32],
+        ..PERFORMANCE.surface
+    },
+    ..PERFORMANCE
+};
+
+/// 8E35's `SwFanControlCustomUnleashed`.
+pub const UNLEASHED_8E35: TableSet = TableSet {
+    cpu: Table {
+        up: &[60, 66, 68, 70, 71, 73, 74, 85, 100],
+        down: &[0, 53, 59, 63, 65, 67, 68, 70, 80],
+        speed: &[19, 21, 23, 25, 28, 32, 36, 41, 48],
+    },
+    gpu: Table {
+        up: &[58, 62, 66, 69, 70, 72, 74, 80, 87],
+        down: &[49, 56, 58, 60, 61, 63, 65, 67, 76],
+        speed: &[19, 21, 23, 25, 28, 32, 36, 41, 48],
+    },
+    surface: Table {
+        speed: &[19, 21, 23, 25, 28, 32],
+        ..UNLEASHED.surface
+    },
+    ..UNLEASHED
+};
+
+/// One board's three sets.
+#[derive(Debug, Clone, Copy)]
+pub struct BoardTables {
+    pub default: &'static TableSet,
+    pub performance: &'static TableSet,
+    pub unleashed: &'static TableSet,
+}
+
+pub const TABLES_8D24: BoardTables = BoardTables {
+    default: &DEFAULT,
+    performance: &PERFORMANCE,
+    unleashed: &UNLEASHED,
+};
+
+pub const TABLES_8E35: BoardTables = BoardTables {
+    default: &DEFAULT_8E35,
+    performance: &PERFORMANCE_8E35,
+    unleashed: &UNLEASHED_8E35,
+};
+
+impl BoardTables {
+    /// The set the Hub uses for a profile.
+    pub fn for_profile(&self, profile: Option<&str>) -> &'static TableSet {
+        match profile {
+            Some("performance") => self.performance,
+            Some(crate::limits::UNLEASHED) => self.unleashed,
+            _ => self.default,
+        }
     }
 }
 
-/// How often a source may move a step. The Hub's cycle.
-pub const STEP_EVERY: Duration = Duration::from_secs(5);
+/// The set the Hub uses for a profile on this machine's board.
+pub fn for_profile(profile: Option<&str>) -> &'static TableSet {
+    crate::limits::board().fans.for_profile(profile)
+}
+
+/// One pass of the Hub's loop. The platform files say 1000 ms and an
+/// `AlgoSpeedX` of 0.5, which the Hub divides by; it logs
+/// `IntervalAlgoShort=2000` at every start.
+pub const PASS_SECS: f32 = 2.0;
+
+/// How often a source may move a step: every fifth pass
+/// (`SwFanControl.FanControlInterval`).
+pub const STEP_EVERY: Duration = Duration::from_secs(10);
 
 /// A table with down edges, and the step it is on.
 #[derive(Debug, Clone, Copy, Default)]
@@ -237,10 +331,10 @@ impl HubFan {
     }
 
     /// The Hub's idle test (`SwFanControl.IsIdleMode`), against its default
-    /// tables. To enter, every source must be under the *down* edge of the
+    /// tables - the only set that idles, so this one's. To enter, every source must be under the *down* edge of the
     /// first step - CPU average 62, GPU 49 - or the palm rest under the
     /// second up edge, 36, its table having no down edges. To stay, under
-    /// the third up edges: 74, 58 and 37. A source that is not reported
+    /// the third up edges: 74, 58 and 37 (8D24's numbers). A source that is not reported
     /// does not hold it back.
     fn idle_test(&self, r: &Readings, cpu_avg: Option<f32>) -> bool {
         let i = if self.idle { 2 } else { 1 };
@@ -252,9 +346,9 @@ impl HubFan {
             }
         };
         let under = |reading: Option<f32>, t: &Table| reading.is_none_or(|v| v < edge(t));
-        under(cpu_avg, &DEFAULT.cpu)
-            && under(r.gpu, &DEFAULT.gpu)
-            && under(r.surface, &DEFAULT.surface)
+        under(cpu_avg, &self.set.cpu)
+            && under(r.gpu, &self.set.gpu)
+            && under(r.surface, &self.set.surface)
     }
 
     pub fn set(&self) -> &'static TableSet {
@@ -266,7 +360,7 @@ impl HubFan {
         self.average.map(|(v, _)| v)
     }
 
-    /// Updates the average and, once a cycle, moves each source a step.
+    /// Updates the average and, every [`STEP_EVERY`], moves each source a step.
     ///
     /// `floor_above_c`: at or above this, on the CPU's raw reading or the
     /// GPU's, the fans are never left stopped. The smoothing is the Hub's
@@ -285,15 +379,15 @@ impl HubFan {
             let next = match self.average {
                 None => t,
                 Some((v, at)) => {
-                    // The Hub updates once a second, or once a pass of its
-                    // five-second idle loop; this is called at the daemon's
+                    // The Hub updates once a pass, two seconds apart or five
+                    // while idle; this is called at the daemon's
                     // interval, so the weight is compounded to match.
                     let secs = now.duration_since(at).as_secs_f32().clamp(0.0, 30.0);
                     let w = if self.idle {
                         1.0 - (1.0 - IDLE_WEIGHT).powf(secs / IDLE_PERIOD_SECS)
                     } else {
-                        let per_second = if t >= v { self.set.rise } else { self.set.fall };
-                        1.0 - (1.0 - per_second).powf(secs)
+                        let per_pass = if t >= v { self.set.rise } else { self.set.fall };
+                        1.0 - (1.0 - per_pass).powf(secs / PASS_SECS)
                     };
                     v + w * (t - v)
                 }
@@ -301,22 +395,23 @@ impl HubFan {
             self.average = Some((next, now));
         }
 
+        // Idle is looked at on every pass, not every fifth: only the steps
+        // have the longer interval. Leaving it steps at once.
+        let set = self.set;
+        let avg = self.average.map(|(v, _)| v);
+        self.idle = set.idles && self.idle_test(&r, avg);
         let due = self
             .last_step
             .is_none_or(|at| now.duration_since(at) >= STEP_EVERY);
-        if due {
+        if self.idle {
+            self.held = (set.cpu.speed[0], 0, 0);
+            self.last_step = None;
+        } else if due {
             self.last_step = Some(now);
-            let set = self.set;
-            let avg = self.average.map(|(v, _)| v);
-            self.idle = set.idles && self.idle_test(&r, avg);
-            if self.idle {
-                self.held = (set.cpu.speed[0], 0, 0);
-            } else {
-                let cpu = avg.map_or(0, |v| self.cpu.advance(&set.cpu, v));
-                let gpu = r.gpu.map_or(0, |t| self.gpu.advance(&set.gpu, t));
-                let surface = r.surface.map_or(0, |t| lookup(&set.surface, t));
-                self.held = (cpu, gpu, surface);
-            }
+            let cpu = avg.map_or(0, |v| self.cpu.advance(&set.cpu, v));
+            let gpu = r.gpu.map_or(0, |t| self.gpu.advance(&set.gpu, t));
+            let surface = r.surface.map_or(0, |t| lookup(&set.surface, t));
+            self.held = (cpu, gpu, surface);
         }
 
         let (cpu, gpu, surface) = self.held;
@@ -368,8 +463,9 @@ mod tests {
     }
 
     fn every_table() -> Vec<(&'static str, Table)> {
-        [&DEFAULT, &PERFORMANCE, &UNLEASHED]
+        [TABLES_8D24, TABLES_8E35]
             .iter()
+            .flat_map(|b| [b.default, b.performance, b.unleashed])
             .flat_map(|s| [(s.name, s.cpu), (s.name, s.gpu), (s.name, s.surface)])
             .collect()
     }
@@ -548,11 +644,47 @@ mod tests {
     }
 
     #[test]
-    fn profiles_choose_their_set() {
-        assert_eq!(for_profile(Some("balanced")).name, "default");
-        assert_eq!(for_profile(Some("low-power")).name, "default");
-        assert_eq!(for_profile(None).name, "default");
-        assert_eq!(for_profile(Some("performance")).name, "performance");
-        assert_eq!(for_profile(Some("unleashed")).name, "unleashed");
+    fn profiles_choose_their_set_on_each_board() {
+        for b in [TABLES_8D24, TABLES_8E35] {
+            assert_eq!(b.for_profile(Some("balanced")).name, "default");
+            assert_eq!(b.for_profile(Some("low-power")).name, "default");
+            assert_eq!(b.for_profile(None).name, "default");
+            assert_eq!(b.for_profile(Some("performance")).name, "performance");
+            assert_eq!(b.for_profile(Some("unleashed")).name, "unleashed");
+        }
+        assert_eq!(TABLES_8D24.default.cpu.up[0], 68);
+        assert_eq!(TABLES_8E35.default.cpu.up[0], 58);
+    }
+
+    #[test]
+    fn the_average_moves_once_every_two_seconds() {
+        // One pass of the Hub's loop at 0.05: 50 + 0.05 x 40.
+        let t0 = Instant::now();
+        let mut f = HubFan::new(&DEFAULT);
+        // The GPU keeps it out of idle, which averages differently.
+        f.decide(readings(50.0, 60.0, 30.0), t0, 200.0);
+        f.decide(
+            readings(90.0, 60.0, 30.0),
+            t0 + Duration::from_secs(2),
+            200.0,
+        );
+        let avg = f.cpu_average().unwrap();
+        assert!((avg - 52.0).abs() < 0.01, "{avg}");
+    }
+
+    #[test]
+    fn idle_ends_between_steps() {
+        let t0 = Instant::now();
+        let mut f = HubFan::new(&DEFAULT);
+        f.decide(readings(55.0, 45.0, 30.0), t0, FLOOR);
+        assert!(f.is_idle());
+        // Two seconds on, not ten: the GPU passes its idle edge.
+        let d = f.decide(
+            readings(55.0, 60.0, 30.0),
+            t0 + Duration::from_secs(2),
+            FLOOR,
+        );
+        assert!(!f.is_idle());
+        assert!(d.target.is_some(), "{}", d.why);
     }
 }

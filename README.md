@@ -283,12 +283,13 @@ omenctl effect wave 7          # none / breathing / pulse / wave / chase / spect
 omenctl effect fps 30          # frames a second for effects, 1-60
 omenctl profile measure        # what each profile actually allows, measured
 omenctl gpu boost              # cTGP and Dynamic Boost, and whether they follow the profile
-omenctl profile unleashed      # the Hub's fourth mode: PL1 71 W, surface held under 54 C
+omenctl profile unleashed      # the Hub's fourth mode: PL1 71 W (80 on 8E35), surface under 54 C
 omenctl power limits           # PL1, the shared CPU+GPU limit, the surface, EPP
 omenctl curve hub              # the Hub's own CPU / GPU / surface fan tables
 omenctl gamemode setup         # Feral GameMode runs a rule while a game is on
 omenctl overlay                # one status line for MangoHud
 omenctl keys check             # which keys send the wrong thing; fixes only those
+sudo omenctl keys map f13      # give a key another key, a shortcut or a macro
 omenctl gpu                    # what is holding the discrete GPU awake
 omenctl gpu mux discrete       # which GPU drives the screen, from the next boot
 omenctl version                # what is running vs what is installed

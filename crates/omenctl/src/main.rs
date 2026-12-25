@@ -30,6 +30,12 @@ USAGE:
     omenctl curve set <POINTS>     Replace it, e.g. 45:0,50:1800,70:2400,90:3300
                                    (temperature:RPM pairs; rpm 0 = fans off,
                                    only valid at the bottom)
+                                   A drawn curve is held to the Hub's lower
+                                   bound: 2900 RPM from 75 C up
+    omenctl curve gpu|surface <POINTS|default|off>
+                                   A curve of its own for the GPU or the palm
+                                   rest; the fans run at whichever asks for
+                                   most. 'default' is the Hub's table
     omenctl curve preset <NAME>    quiet / default / performance
     omenctl curve reset            Back to the built-in OMEN Gaming Hub table
     omenctl curve code             The curve as one line, to paste to somebody
@@ -56,12 +62,13 @@ USAGE:
                                    right. Persists across reboots.
 
     omenctl app                    List the per-application profiles
-    omenctl app add <PROCESS> [PROFILE] [FAN] [NNhz]
+    omenctl app add <PROCESS> [PROFILE] [FAN] [NNhz] [#RRGGBB ...]
                                    e.g. omenctl app add cs2 performance 3000
                                    PROFILE is a platform profile, FAN is
                                    curve / max / auto / an RPM number, or
                                    curve:quiet / curve:performance to run a
-                                   named curve while it is open
+                                   named curve while it is open. One colour
+                                   lights the whole keyboard, four a zone each
     omenctl app remove <PROCESS>   Drop one
     omenctl app running            What you are running now, by the name a
                                    profile has to match
@@ -94,16 +101,20 @@ USAGE:
                                    'none' clears that rule
     omenctl power limits           Unleashed, PL1, the shared CPU+GPU limit, the
                                    surface temperature, battery floors, EPP
-    omenctl power pl1 <25-71>      PL1 in Unleashed, watts
-    omenctl power surface <44-54>  The palm rest temperature Unleashed holds
-    omenctl power tpp performance|unleashed <0-20>
-                                   Watts added to the shared CPU+GPU limit
+    omenctl power pl1 <WATTS>      PL1 in Unleashed
+    omenctl power surface <C>      The palm rest temperature Unleashed holds
+    omenctl power tpp performance|unleashed <WATTS>
+                                   Watts added to the shared CPU+GPU limit;
+                                   'power limits' shows this board's ranges
     omenctl power floor performance|unleashed <PERCENT>
                                    Below this on battery, the mode steps down
     omenctl power epp on|off       The CPU's EPP hint follows the profile
     omenctl power weak-adapter battery|mains
                                    An adapter the firmware counts as too weak
                                    gets the battery rule (default: mains)
+    omenctl power eco-refresh <NNhz|off>
+                                   The panel's rate while in low-power, as the
+                                   Hub's Eco mode does with 60 (needs session)
 
     omenctl gamemode [on|off]      Feral GameMode started / ended (gamemode.ini)
     omenctl gamemode rule <PROFILE> [FAN] [NNhz]
@@ -140,6 +151,12 @@ USAGE:
                                    ones send the wrong key, and writes a rule
                                    for this board that fixes only those
     omenctl keys reset             Remove that rule
+    omenctl keys list              Keys that were given something else to do
+    omenctl keys map <ACTION>      Give the key you press something else to do:
+                                   another key (f13), a shortcut
+                                   (ctrl+shift+esc), a sequence
+                                   (ctrl+c 100ms ctrl+v) or 'none'. Needs root
+    omenctl keys unmap <KEY|all>   Make a key itself again. Needs root
     omenctl reload                 Make the daemon re-read its configuration
     omenctl fix [WHAT]             The things here that need root - restarting
                                    the service, reloading a module, joining the
@@ -220,6 +237,21 @@ fn restore_sigpipe() {
     // disposition.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// Set by SIGTERM or Ctrl+C while `omenctl session` runs.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn stop_on_signal() {
+    extern "C" fn stop(_: libc::c_int) {
+        STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let handler = stop as extern "C" fn(libc::c_int);
+    // SAFETY: the handler only stores to an atomic, which is allowed in one.
+    unsafe {
+        libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
     }
 }
 
@@ -415,6 +447,118 @@ fn set_profile(args: &[String]) -> Result<()> {
     client::report(client::send(&Request::SetProfile { profile })?)
 }
 
+/// Keeps the terminal from echoing each key as an escape sequence (^[[24~ for
+/// F12) into the middle of a report, until it is dropped - early returns
+/// included.
+struct NoEcho;
+
+impl NoEcho {
+    fn new() -> Self {
+        Self::set(false);
+        Self
+    }
+
+    fn set(on: bool) {
+        if let Ok(tty) = std::fs::File::open("/dev/tty") {
+            let _ = std::process::Command::new("stty")
+                .arg(if on { "echo" } else { "-echo" })
+                .stdin(tty)
+                .status();
+        }
+    }
+}
+
+impl Drop for NoEcho {
+    fn drop(&mut self) {
+        Self::set(true);
+    }
+}
+
+/// `omenctl keys list` / `map` / `unmap`: the file omend keeps in force.
+fn key_map(args: &[String], is_root: bool) -> Result<()> {
+    use omen_core::keys::{self, Action, KeyMap, Keyboard, Mapping};
+    use std::time::Duration;
+
+    let what = args.get(1).map(String::as_str).unwrap_or_default();
+    let path = std::path::Path::new(keys::MAP_PATH);
+    let mut map = KeyMap::load(path).map_err(anyhow::Error::msg)?;
+    if what == "list" {
+        if map.keys.is_empty() {
+            println!("  every key is itself");
+        }
+        for m in &map.keys {
+            println!("  {:<12} -> {}", keys::key_name(m.code), m.to);
+        }
+        return Ok(());
+    }
+    if !is_root {
+        bail!("this needs root: sudo omenctl {}", args.join(" "));
+    }
+
+    let done = if what == "unmap" {
+        let Some(name) = args.get(2) else {
+            bail!("usage: omenctl keys unmap <KEY|all>, with a name from: omenctl keys list");
+        };
+        let before = map.keys.len();
+        map.keys.retain(|m| {
+            name != "all" && keys::key_name(m.code) != *name && keys::key_code(name) != Some(m.code)
+        });
+        if map.keys.len() == before {
+            bail!("{name} was not given anything else to do");
+        }
+        format!("{name}: itself again")
+    } else {
+        let to = args.get(2..).unwrap_or_default().join(" ");
+        Action::parse(&to).map_err(|e| {
+            anyhow::anyhow!(
+                "{e}\nusage: omenctl keys map f13 | ctrl+shift+esc | ctrl+c 100ms ctrl+v | none"
+            )
+        })?;
+        let Some(dev) = keys::keyboard_device() else {
+            bail!("no built-in AT keyboard was found in /proc/bus/input/devices");
+        };
+        let mut kb = Keyboard::open(&dev)?;
+        println!("  Press the key that is to do this: {to}");
+        let echo = NoEcho::new();
+        kb.drain();
+        let presses = kb.next_presses(Duration::from_secs(10));
+        drop(echo);
+        let (scancode, sent) = match presses.as_slice() {
+            [] => bail!("nothing was pressed"),
+            [one] => match one.scancode {
+                Some(scancode) => (scancode, one.code),
+                None => bail!("{} came without a scancode", keys::key_name(one.code)),
+            },
+            // Its parts have scancodes of other keys, which would change too.
+            _ => bail!(
+                "that key sends a combination, {}, and cannot be changed on its own",
+                keys::describe(&presses)
+            ),
+        };
+        // A key that is mapped already sends what it was given.
+        let old = map.keys.iter().position(|m| m.scancode == scancode);
+        let code = old.map_or(sent, |i| map.keys[i].code);
+        let name = keys::key_name(code);
+        if let Some(why) = keys::cannot_map(code) {
+            bail!("{name} is {why}");
+        }
+        let mapping = Mapping { scancode, code, to };
+        let done = format!("{name} -> {}", mapping.to);
+        match old {
+            Some(i) => map.keys[i] = mapping,
+            None => map.keys.push(mapping),
+        }
+        done
+    };
+
+    map.save(path).map_err(anyhow::Error::msg)?;
+    println!("  {done}");
+    if client::send(&Request::Status).is_err() {
+        println!("  omend is not running; it takes effect when it does");
+    }
+    Ok(())
+}
+
 /// `omenctl keys check` / `reset`. See omen_core::keys.
 fn keys(args: &[String]) -> Result<()> {
     use omen_core::keys::{self, Fix, Keyboard};
@@ -448,8 +592,18 @@ fn keys(args: &[String]) -> Result<()> {
             println!("  the keyboard's keymap is back to the defaults and systemd's own map");
             return Ok(());
         }
+        Some("list" | "map" | "unmap") => return key_map(args, is_root),
         Some("check") => {}
-        _ => bail!("usage: omenctl keys check | omenctl keys reset"),
+        _ => bail!("usage: omenctl keys check | reset | list | map <ACTION> | unmap <KEY|all>"),
+    }
+
+    // A key that was given something else to do would be taken for a wrong one.
+    let mapped = keys::KeyMap::load(std::path::Path::new(keys::MAP_PATH));
+    if mapped.is_ok_and(|m| !m.keys.is_empty()) {
+        bail!(
+            "some keys were given something else to do (omenctl keys list), and this check \
+             would take them for wrong ones. First: sudo omenctl keys unmap all"
+        );
     }
 
     let Some(dev) = keys::keyboard_device() else {
@@ -467,27 +621,7 @@ fn keys(args: &[String]) -> Result<()> {
     println!("  does not have. The desktop sees the presses too, so PrtSc may take a");
     println!("  screenshot.\n");
 
-    // The terminal would echo each key as an escape sequence (^[[24~ for
-    // F12) into the middle of the report. Echo is put back on the way out,
-    // including an early return.
-    struct NoEcho;
-    impl NoEcho {
-        fn set(on: bool) {
-            if let Ok(tty) = std::fs::File::open("/dev/tty") {
-                let _ = std::process::Command::new("stty")
-                    .arg(if on { "echo" } else { "-echo" })
-                    .stdin(tty)
-                    .status();
-            }
-        }
-    }
-    impl Drop for NoEcho {
-        fn drop(&mut self) {
-            NoEcho::set(true);
-        }
-    }
-    NoEcho::set(false);
-    let echo = NoEcho;
+    let echo = NoEcho::new();
 
     let mut fixes = Vec::new();
     for want in keys::CHECKS {
@@ -739,6 +873,9 @@ fn measure_profiles() -> Result<()> {
         );
     }
     match restored {
+        Ok(Response::Error { message }) => {
+            println!("\n  could not put the profile back to {before}: {message}")
+        }
         Ok(_) => println!("\n  profile put back to {before}"),
         Err(e) => println!("\n  could not put the profile back to {before}: {e}"),
     }
@@ -866,16 +1003,33 @@ fn app_profiles(args: &[String]) -> Result<()> {
                 fan: None,
                 curve: None,
                 refresh_hz: None,
+                zones: Vec::new(),
             };
-            // Profile, fan and rate are all optional and may come in any
-            // order; parse_rule tells them apart by shape.
-            let rule = parse_rule(&args[3..])?;
+            // Everything is optional and may come in any order: a colour
+            // starts with #, and parse_rule tells the rest apart by shape.
+            let (colours, words): (Vec<String>, Vec<String>) =
+                args[3..].iter().cloned().partition(|a| a.starts_with('#'));
+            for c in &colours {
+                let c = parse_hex(c)?;
+                entry.zones.push([c.r, c.g, c.b]);
+            }
+            if !entry.zones.is_empty() && entry.zone_colours().is_none() {
+                bail!("give one colour for the whole keyboard, or four, one a zone");
+            }
+            let rule = parse_rule(&words)?;
             entry.profile = rule.profile;
             entry.fan = rule.fan;
             entry.curve = rule.curve;
             entry.refresh_hz = rule.refresh_hz;
-            if entry.profile.is_none() && entry.fan.is_none() && entry.refresh_hz.is_none() {
-                bail!("give a profile, a fan mode or a refresh rate - otherwise there is nothing to apply");
+            if entry.profile.is_none()
+                && entry.fan.is_none()
+                && entry.refresh_hz.is_none()
+                && entry.zones.is_empty()
+            {
+                bail!(
+                    "give a profile, a fan mode, a refresh rate or a colour - otherwise there \
+                     is nothing to apply"
+                );
             }
 
             apps.retain(|a| !a.process.eq_ignore_ascii_case(&process));
@@ -1245,8 +1399,14 @@ fn calibrate(args: &[String]) -> Result<()> {
     }
     let before = snap.mode.unwrap_or(ControlMode::Curve);
 
+    // The file the daemon runs on, which need not be the default one.
+    let path = snap
+        .config_path
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(Config::default_path);
+    let cfg = Config::load(&path).unwrap_or_default();
     let steps: Vec<u32> = {
-        let cfg = Config::load(&Config::default_path()).unwrap_or_default();
         let (min, max) = (cfg.fan.min_rpm, cfg.fan.max_rpm);
         let mut v = vec![min];
         // Five points across the range, on the EC's own hundred-RPM grid.
@@ -1271,12 +1431,29 @@ fn calibrate(args: &[String]) -> Result<()> {
 
     println!("{:>10}  {:>10}  {:>10}", "setpoint", "fan 1", "fan 2");
     let mut measured: Vec<(u32, Option<u32>, Option<u32>)> = Vec::new();
+    let mut failure = None;
 
     for rpm in &steps {
-        client::send(&Request::SetMode(ControlMode::Manual { rpm: *rpm }))?;
+        match client::send(&Request::SetMode(ControlMode::Manual { rpm: *rpm })) {
+            Ok(Response::Error { message }) => {
+                failure = Some(anyhow::anyhow!("{message}"));
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
         std::thread::sleep(SETTLE);
 
-        let now = app_snapshot()?;
+        let now = match app_snapshot() {
+            Ok(now) => now,
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        };
         // The guard has taken over, or the machine is hot. Either way this is
         // not the time to be holding a fan at a fixed speed for science.
         if now.safety_fallback {
@@ -1307,8 +1484,13 @@ fn calibrate(args: &[String]) -> Result<()> {
 
     // Always, including after an early stop: leaving somebody's fans pinned
     // at a measured setpoint is the one outcome this must not have.
-    client::send(&Request::SetMode(before))?;
-    println!("\nfan back to {before}");
+    match client::send(&Request::SetMode(before))? {
+        Response::Error { message } => bail!("the fan was not put back to {before}: {message}"),
+        _ => println!("\nfan back to {before}"),
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
 
     let real: Vec<u32> = measured
         .iter()
@@ -1325,18 +1507,21 @@ fn calibrate(args: &[String]) -> Result<()> {
     };
 
     println!("\nmeasured range: {low}-{high} RPM");
-    let cfg = Config::load(&Config::default_path()).unwrap_or_default();
     // A tolerance rather than an exact match: the tachometer is noisy and the
     // fan does not hold a setpoint to the RPM.
     const TOLERANCE: u32 = 300;
     if high + TOLERANCE < cfg.fan.max_rpm {
         println!(
-            "\n  The fans never reached the configured maximum ({} RPM). The top of any\n               curve above about {high} RPM is doing nothing on this machine. In\n               /etc/omen/omend.toml:\n\n      [fan]\n      max_rpm = {high}",
-            cfg.fan.max_rpm
+            "\n  The fans never reached the configured maximum ({} RPM). The top of any\n  \
+             curve above about {high} RPM is doing nothing on this machine. In\n  \
+             {}:\n\n      [fan]\n      max_rpm = {high}",
+            cfg.fan.max_rpm,
+            path.display()
         );
     } else if *low > cfg.fan.min_rpm + TOLERANCE {
         println!(
-            "\n  The fans never went below {low} RPM, but the configuration says they can\n               reach {}. A curve asking for less than {low} will be quietly clamped.",
+            "\n  The fans never went below {low} RPM, but the configuration says they can\n  \
+             reach {}. A curve asking for less than {low} will be quietly clamped.",
             cfg.fan.min_rpm
         );
     } else {
@@ -1405,6 +1590,10 @@ fn battery(args: &[String]) -> Result<()> {
 /// The same edit-the-file-not-the-snapshot rule as the application profiles,
 /// and for the same reason: a read-modify-write against a snapshot taken just
 /// after a previous edit resurrects what was removed.
+/// The conditions, for the messages that ask for one.
+const TRIGGER_KINDS: &str =
+    "temp-above / battery-below / idle / lid-closed / time-between / wifi-ssid";
+
 fn triggers(args: &[String]) -> Result<()> {
     use omen_core::triggers::{Kind, Trigger};
 
@@ -1433,9 +1622,7 @@ fn triggers(args: &[String]) -> Result<()> {
             "lid_closed" | "lid" => Kind::LidClosed,
             "time_between" | "time" => Kind::TimeBetween,
             "wifi_ssid" | "wifi" | "ssid" => Kind::WifiSsid,
-            other => bail!(
-                "unknown trigger: {other}                  (temp-above / battery-below / idle / lid-closed)"
-            ),
+            other => bail!("unknown trigger: {other} ({TRIGGER_KINDS})"),
         })
     };
 
@@ -1465,9 +1652,9 @@ fn triggers(args: &[String]) -> Result<()> {
         }
 
         Some("add") => {
-            let raw = args.get(2).ok_or_else(|| {
-                anyhow::anyhow!("which condition? (temp-above / battery-below / idle / lid-closed)")
-            })?;
+            let raw = args
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("which condition? ({TRIGGER_KINDS})"))?;
             let when = parse_kind(raw)?;
 
             let mut entry = Trigger {
@@ -1532,9 +1719,9 @@ fn triggers(args: &[String]) -> Result<()> {
 
             entry.check().map_err(|e| anyhow::anyhow!("{e}"))?;
 
-            // One entry per condition: two rules watching the same thing can
-            // only disagree, and the second would never fire.
-            list.retain(|t| t.when != when);
+            // One entry per subject: a second threshold replaces the first,
+            // a second network or time window stands beside it.
+            list.retain(|t| !t.same_subject(&entry));
             list.push(entry);
             client::report(client::send(&Request::SetTriggers { triggers: list })?)
         }
@@ -1544,8 +1731,23 @@ fn triggers(args: &[String]) -> Result<()> {
                 .get(2)
                 .ok_or_else(|| anyhow::anyhow!("which condition?"))?;
             let when = parse_kind(raw)?;
+            // A network or a window may be named, to drop that one alone.
+            let named = &args[3..];
             let before = list.len();
-            list.retain(|t| t.when != when);
+            list.retain(|t| {
+                t.when != when
+                    || match when {
+                        Kind::WifiSsid => named.first().is_some_and(|want| {
+                            !t.ssid
+                                .as_deref()
+                                .is_some_and(|s| s.trim().eq_ignore_ascii_case(want.trim()))
+                        }),
+                        Kind::TimeBetween if !named.is_empty() => {
+                            t.from.as_ref() != named.first() || t.to.as_ref() != named.get(1)
+                        }
+                        _ => false,
+                    }
+            });
             if list.len() == before {
                 bail!("no {when} trigger is configured");
             }
@@ -1605,12 +1807,14 @@ fn power_rules(args: &[String]) -> Result<()> {
 
 /// Unleashed, the shared CPU+GPU limit, the battery floors and EPP.
 fn power_limits(args: &[String], snap: &omen_core::ipc::Snapshot) -> Result<()> {
-    use omen_core::limits::platform;
-
     let Some(state) = snap.power.clone() else {
         bail!("the daemon reports no power state - is it older than this omenctl?");
     };
     let mut cfg = state.config;
+    // A daemon older than this omenctl does not send them; its board is ours.
+    let ranges = state
+        .ranges
+        .unwrap_or_else(|| omen_core::limits::board().ranges());
     let number = |i: usize| -> Result<u8> {
         args.get(i)
             .ok_or_else(|| anyhow::anyhow!("a number is required"))?
@@ -1626,7 +1830,7 @@ fn power_limits(args: &[String], snap: &omen_core::ipc::Snapshot) -> Result<()> 
                 if state.unleashed_supported {
                     "available (omenctl profile unleashed)"
                 } else {
-                    "not on this machine (omen-kbd-rgb 0.3.0 on 8D24)"
+                    "not on this machine (needs omen-kbd-rgb on 8D24 or 8E35)"
                 },
             );
             field("PL1 now", w(state.pl1_w));
@@ -1667,18 +1871,29 @@ fn power_limits(args: &[String], snap: &omen_core::ipc::Snapshot) -> Result<()> 
                 );
             }
             println!();
-            field("unleashed PL1", format!("{} W", cfg.unleashed_pl1_w));
+            let (lo, hi) = ranges.pl1_w;
+            field(
+                "unleashed PL1",
+                format!("{} W ({lo}-{hi})", cfg.unleashed_pl1_w),
+            );
+            let (lo, hi) = ranges.surface_c;
             field(
                 "unleashed surface",
-                format!("{} C", cfg.unleashed_surface_c),
+                format!("{} C ({lo}-{hi})", cfg.unleashed_surface_c),
             );
             field(
                 "unleashed shared +",
-                format!("{} W", cfg.unleashed_tpp_offset_w),
+                format!(
+                    "{} W (0-{})",
+                    cfg.unleashed_tpp_offset_w, ranges.tpp_offset_max_w
+                ),
             );
             field(
                 "performance shared +",
-                format!("{} W", cfg.performance_tpp_offset_w),
+                format!(
+                    "{} W (0-{})",
+                    cfg.performance_tpp_offset_w, ranges.tpp_offset_max_w
+                ),
             );
             field(
                 "battery floors",
@@ -1705,7 +1920,7 @@ fn power_limits(args: &[String], snap: &omen_core::ipc::Snapshot) -> Result<()> 
             Some("unleashed") => cfg.unleashed_tpp_offset_w = number(3)?,
             _ => bail!(
                 "omenctl power tpp performance|unleashed <0-{}>",
-                platform::TPP_MAX_OFFSET_W
+                ranges.tpp_offset_max_w
             ),
         },
         Some("floor") => match args.get(2).map(String::as_str) {
@@ -1729,12 +1944,37 @@ fn power_limits(args: &[String], snap: &omen_core::ipc::Snapshot) -> Result<()> 
             return client::report(client::send(&Request::SetAutomationSwitches {
                 game_performance: None,
                 weak_adapter_is_battery: Some(on),
+                eco_refresh_hz: None,
+            })?);
+        }
+        Some("eco-refresh") => {
+            let hz = match args.get(2).map(String::as_str) {
+                Some("off") => 0,
+                Some(raw) => match parse_hz(raw)? {
+                    Some(hz) => hz,
+                    None => bail!("omenctl power eco-refresh 60hz|off"),
+                },
+                None => {
+                    field(
+                        "in low-power",
+                        match snap.eco_refresh_hz {
+                            Some(hz) => format!("{hz} Hz"),
+                            None => "the refresh rate is left alone".into(),
+                        },
+                    );
+                    return Ok(());
+                }
+            };
+            return client::report(client::send(&Request::SetAutomationSwitches {
+                game_performance: None,
+                weak_adapter_is_battery: None,
+                eco_refresh_hz: Some(hz),
             })?);
         }
         Some(other) => {
             bail!(
                 "unknown: {other} (ac / battery / limits / pl1 / surface / tpp / floor / epp / \
-                 weak-adapter)"
+                 weak-adapter / eco-refresh)"
             )
         }
         None => unreachable!("handled by power_rules"),
@@ -1764,6 +2004,7 @@ fn gamemode(args: &[String]) -> Result<()> {
             client::report(client::send(&Request::SetAutomationSwitches {
                 game_performance: Some(on),
                 weak_adapter_is_battery: None,
+                eco_refresh_hz: None,
             })?)
         }
         Some("setup") => {
@@ -1858,7 +2099,17 @@ fn session() -> Result<()> {
     let mut asked: Option<u32> = None;
     // The rate before the first change, to go back to.
     let mut original: Option<u32> = None;
+    // The last request that failed, so a retry is not a line every two seconds.
+    let mut failed: Option<Option<u32>> = None;
+    stop_on_signal();
     loop {
+        // Stopped with a rate held: it is ours to undo.
+        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(hz) = original {
+                omen_core::display::set_rate(backend, hz).map_err(|e| anyhow::anyhow!(e))?;
+            }
+            return Ok(());
+        }
         let want = match client::send(&Request::Status) {
             Ok(Response::Ok(snap)) => snap.refresh_hz,
             _ => asked,
@@ -1873,16 +2124,32 @@ fn session() -> Result<()> {
                     }
                     Some(hz)
                 }
-                None => original.take(),
+                None => original,
             };
-            if let Some(hz) = target {
-                match omen_core::display::set_rate(backend, hz) {
-                    Ok(Some(what)) => println!("{what}"),
-                    Ok(None) => {}
-                    Err(e) => eprintln!("could not set {hz} Hz: {e}"),
+            let done = match target.map(|hz| (hz, omen_core::display::set_rate(backend, hz))) {
+                Some((_, Ok(what))) => {
+                    if let Some(what) = what {
+                        println!("{what}");
+                    }
+                    true
                 }
+                Some((hz, Err(e))) => {
+                    if failed != Some(want) {
+                        eprintln!("could not set {hz} Hz, will keep trying: {e}");
+                    }
+                    false
+                }
+                None => true,
+            };
+            if done {
+                failed = None;
+                asked = want;
+                if want.is_none() {
+                    original = None;
+                }
+            } else {
+                failed = Some(want);
             }
-            asked = want;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
@@ -2050,7 +2317,7 @@ fn status() -> Result<()> {
                 .unwrap_or_else(|| "no fan control on this machine".into()),
         );
         if snap.safety_fallback {
-            println!("  ! the critical cutout has tripped - control is with the EC");
+            println!("  ! a safety override is active - the fans are at full power");
         }
         if let (Some(l), Some(c)) = (&snap.driver_label, snap.driver_temp_c) {
             field("driving sensor", format!("{l} {c:.1} C"));
@@ -2096,10 +2363,10 @@ fn status() -> Result<()> {
         "board",
         format!(
             "{board}{}",
-            if board == "8D24" {
+            if omen_core::caps::H2RA_BOARDS.contains(&board.as_str()) {
                 ""
             } else {
-                "  (expected: 8D24)"
+                "  (not a board this was read from: 8D24, 8E35)"
             }
         ),
     );
@@ -2235,16 +2502,66 @@ fn set_curve(args: &[String]) -> Result<()> {
     // names the problem rather than a socket round-trip that does.
     omen_core::curve::Curve::new(points.clone())?;
 
+    // New points say nothing about how to read between them, so what is
+    // configured stays: sending the default here turned a "linear" curve
+    // back into steps.
+    let interpolation = app_snapshot()?
+        .curve
+        .map(|c| c.interpolation)
+        .unwrap_or_default();
     client::report(client::send(&Request::SetCurve(CurveSpec {
         points,
-        interpolation: Default::default(),
+        interpolation,
     }))?)
+}
+
+/// The GPU's or the palm rest's own curve: shows it, sets it, drops it.
+fn source_curve(source: omen_core::curve::Source, what: Option<&String>) -> Result<()> {
+    use omen_core::curve::Source;
+    let points = match what.map(String::as_str) {
+        None => {
+            let snap = app_snapshot()?;
+            let points = match source {
+                Source::Gpu => snap.gpu_curve,
+                Source::Surface => snap.surface_curve,
+            };
+            if points.is_empty() {
+                println!("no curve of its own; 'default' takes OMEN Gaming Hub's table:");
+                print_points(source.hub_curve().points());
+            } else {
+                print_points(&points);
+            }
+            return Ok(());
+        }
+        Some("off") => Vec::new(),
+        Some("default") => source.hub_curve().points().to_vec(),
+        Some(spec) => {
+            let points = parse_points(spec)?;
+            omen_core::curve::Curve::new(points.clone())?;
+            points
+        }
+    };
+    client::report(client::send(&Request::SetSourceCurve { source, points })?)
+}
+
+fn print_points(points: &[omen_core::curve::Point]) {
+    println!("\n  {:>11}  target", "temperature");
+    for p in points {
+        let target = if p.rpm == 0 {
+            "fans off (idle)".to_string()
+        } else {
+            format!("{} RPM", p.rpm)
+        };
+        println!("  {:>9.0} C  {target}", p.temp_c);
+    }
 }
 
 fn curve(args: &[String]) -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("set") => return set_curve(args),
         Some("reset") => return client::report(client::send(&Request::ResetCurve)?),
+        Some("gpu") => return source_curve(omen_core::curve::Source::Gpu, args.get(2)),
+        Some("surface") => return source_curve(omen_core::curve::Source::Surface, args.get(2)),
         Some("hub") => {
             return client::report(client::send(&Request::SetFanAlgorithm {
                 algorithm: "hub".into(),
@@ -2355,14 +2672,15 @@ fn curve(args: &[String]) -> Result<()> {
             path.display()
         );
     }
-    println!("\n  {:>11}  target", "temperature");
-    for p in curve.points() {
-        let target = if p.rpm == 0 {
-            "fans off (idle)".to_string()
-        } else {
-            format!("{} RPM", p.rpm)
-        };
-        println!("  {:>9.0} C  {target}", p.temp_c);
+    print_points(curve.points());
+    for source in [
+        omen_core::curve::Source::Gpu,
+        omen_core::curve::Source::Surface,
+    ] {
+        if let Some(own) = cfg.source_curve(source)? {
+            println!("\n  {}, a curve of its own:", source.as_str());
+            print_points(own.points());
+        }
     }
     println!(
         "\n  hysteresis {:.1} C, minimum dwell {} s, sampling every {} s",

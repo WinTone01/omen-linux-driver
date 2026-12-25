@@ -252,6 +252,8 @@ omenctl curve set 45:0,55:1800,75:2400,92:3600
                               # replace it (temperature:RPM; rpm 0 = fans off,
                               # only valid at the bottom)
 omenctl curve preset quiet    # quiet / default / performance
+omenctl curve gpu default     # a curve of the GPU's own (points, default or off)
+omenctl curve surface default # and one for the palm rest
 omenctl curve reset           # back to the built-in OMEN Gaming Hub table
 omenctl clean 20              # fans at full power for 20s, to clear dust
 
@@ -269,6 +271,7 @@ omenctl effect fps 60         # frames a second, 1-60 (default 30)
 omenctl app                   # per-application profiles
 omenctl app add cs2 performance curve:performance
                               # or a fixed target: omenctl app add cs2 3000
+omenctl app add cs2 '#e81123' # the keyboard's colour while it runs, or four
 omenctl app remove cs2
 omenctl app running           # what you are running, by the name to match
 omenctl trigger               # rules that follow the machine's own state
@@ -278,6 +281,7 @@ omenctl trigger add lid-closed low-power
 omenctl trigger add time-between 23:00 07:00 low-power curve:quiet
 omenctl trigger add wifi-ssid Office balanced curve:quiet
 omenctl trigger remove idle
+omenctl trigger remove wifi-ssid Office   # that network; without a name, all of them
 omen-ui --tab graphics        # open the window on one page
 omenctl gpu mux               # which GPU drives the screen (hybrid/discrete/uma)
 omenctl gpu mux discrete      # from the next boot
@@ -364,7 +368,13 @@ The conditions are `temp_above`, `battery_below`, `idle`, `lid_closed`,
 network being the only thing on a laptop that knows where it is. The clock and
 the network name are the only readings here that cost a process to find out,
 so they are looked up only when a trigger asks for them and the answer is kept
-for a minute.
+for a minute. The network name comes from NetworkManager where it runs, and
+from `iw` where it does not (iwd or wpa_supplicant alone) - which needs the
+`iw` package. The service cannot reach the network itself: its unit allows
+local sockets and netlink, nothing else.
+
+A second threshold for the same condition replaces the first. Networks and
+time windows stand beside each other, one rule each.
 
 `idle` is measured from CPU time in `/proc/stat`, not from the keyboard: the
 daemon runs as root outside any login session and cannot see input without
@@ -712,8 +722,9 @@ The global brightness LED is deliberately named `omen::kbd_backlight`: desktop
 environments and `upower` look for keyboard backlights matching
 `*::kbd_backlight`, so the brightness keys work. Fn+F4 is followed too. The
 firmware steps the keyboard through bright, dim (its own 50 %) and off without
-telling anyone, so the module checks every two seconds (`poll_ms` module
-parameter; 0 turns it off). It reports each step through
+telling anyone, so the module checks: four times a second on 8D24 and 8E35,
+where it is one read of memory, and every two seconds elsewhere, where it is a
+firmware call (`poll_ms` module parameter; 0 turns it off). It reports each step through
 `brightness_hw_changed`, which is what the desktop's on-screen indicator
 listens to. The value it reports is what the keyboard shows: the level set
 here times the firmware's. The firmware's dim level cannot be set from
@@ -841,6 +852,45 @@ only keys that came out wrong, only for this board (`rn8D24`), and goes to
 without root, it saves the rule in `~/.config/omen-control/keyboard.hwdb` and
 prints the commands that install it.
 
+## Giving a key something else to do
+
+```bash
+sudo omenctl keys map f13                    # then press the key: it becomes F13
+sudo omenctl keys map ctrl+shift+esc         # a shortcut, held while the key is
+sudo omenctl keys map ctrl+c 100ms alt+tab 100ms ctrl+v
+                                             # a sequence, once per press
+sudo omenctl keys map none                   # the key does nothing
+omenctl keys list
+sudo omenctl keys unmap capslock             # or: all
+```
+
+What OMEN Gaming Hub's key assignment does: another key, a shortcut, a macro, or
+nothing. There is no page for it in the window. Names are those of
+`linux/input-event-codes.h` in lower case (`capslock`, `playpause`, `kp5`), and a letter is its
+place on a US keyboard: on a Turkish Q layout `semicolon` types `ş`. A
+sequence can have 64 steps and wait ten seconds in all.
+
+The keyboard is never grabbed, so nothing here can leave it dead. A key that
+becomes another key is changed in the kernel's own keymap. A key with a
+shortcut or a sequence sends one of the kernel's macro keycodes instead, and
+omend answers that by typing on a virtual keyboard; with omend stopped, that
+key is itself again. omend reads the keyboard only while there is such a key.
+
+Ctrl, Shift, Alt, Super, Fn and Enter cannot be changed, nor can a key that
+sends a combination by itself. The choices are in `/etc/omen/keys.toml`, which
+only root can write - unlike the rest of the settings, which the `omen` group
+can change - because it decides what is typed. Many online games forbid
+macros; that is between you and the game.
+
+## Fn+P
+
+On 8D24, with the hp-wmi this project builds, Fn+P goes low-power → balanced →
+performance → Unleashed and round again, as under the Hub. The kernel's own
+handling of that key leaves Unleashed out, and still does while omend is not
+running, because the limit that keeps the palm rest cool there is omend's. On
+other boards, 8E35 included, hp-wmi is the kernel's and Fn+P leaves Unleashed
+out; the OMEN key set to `profile` reaches it.
+
 ## Notifications
 
 With *Warn me* on in Settings, the window raises a desktop notification in
@@ -895,8 +945,23 @@ default. Three smaller things were fixed along the way:
 Surveyed on Windows, from the Hub's logs, the platform configuration it ships
 for this board, and its decompiled assemblies. The protocol and every number
 used below are in [hub-gap.md](research/hub-gap.md). Everything in this
-section needs **omen-kbd-rgb 0.3.0** on board 8D24, and none of it has been
-measured on Linux yet. The list at the end of hub-gap.md says what to check.
+section needs **omen-kbd-rgb 0.3.0** on board 8D24 or 8E35, and none of it has
+been measured on Linux yet. The numbers in the text are 8D24's; HP gives 8E35
+its own, and omend picks them by the board name:
+
+| | 8D24 | 8E35 |
+|---|---|---|
+| Unleashed PL1 | 25-71 W | 45-80 W |
+| Unleashed surface limit | 44-54 °C | 42-54 °C |
+| Shared limit, added | 0-20 W | 0-27 W |
+| Palm rest, balanced: limit / PL1 / release | 52 / 49 / 43 °C | 55 / 52 / 45 °C |
+| Palm rest, performance | 54 / 50 / 44 °C | 55 / 54 / 47 °C |
+| Lowest PL1 for the palm rest: balanced, performance | 30, 35 W | 45, 45 W |
+| Lowest PL1 for the battery | 35 W | 45 W |
+| Fan tables | from 1800 RPM | from 1900 RPM, other edges |
+
+8E35's were read out of the Hub on an 8D24 machine and have not run on an 8E35
+yet. The list at the end of hub-gap.md says what to check.
 
 ### Unleashed
 
@@ -935,15 +1000,21 @@ On mains the Hub runs two more loops whatever the mode, and omend does too:
   performance) costs PL1 5 W a degree; at the limit it costs 5 W every 30 s
   and the GPU is held back - Dynamic Boost off in performance, and in
   balanced cTGP and Dynamic Boost off and the GPU's slowdown temperature down
-  from 87 to 75 °C. At 43 °C (44 °C) it all comes back. These are HP's
+  from 87 to 75 °C. At 43 °C (44 °C) the GPU comes back, and PL1 climbs a step
+  every 30 s: 5 W, 10 on a CPU under 85 °C, 1 on one over 90. These are HP's
   numbers for this chassis; the Hub's logs never saw the palm rest above
   45 °C, so this is protection rather than something you will see often.
 * **The battery.** A battery that discharges with the charger in means the
   adapter is not keeping up. Below 90 % (60 % in Unleashed - 100 minus the
-  battery floors above), PL1 comes down a watt a second, to 35 W at the
-  least, and climbs back when the battery stops draining. `omenctl power
+  battery floors above), PL1 comes down a watt every two seconds, to 35 W at
+  the least. When the battery stops draining it climbs back in the same
+  30-second steps; in Unleashed, at once. `omenctl power
   limits` says when this is happening, and `omenctl doctor` says when the
   firmware does not count the adapter as enough.
+
+PL1 is also written again every 30 s on mains, as the Hub does, so a value the
+firmware or another program puts there does not stay. The first time that
+happens in a profile, omend's log says so.
 
 ### The surface temperature
 
@@ -961,7 +1032,8 @@ omenctl power tpp performance 10 # +10 W shared limit in performance
 ```
 
 The raw controls are `cpu_pl1` and `gpu_tpp` under
-`/sys/devices/platform/omen-kbd-rgb/`, in watts. They go through WMI `0x29`,
+`/sys/devices/platform/omen-kbd-rgb/`, in watts. While omend runs on mains, a
+`cpu_pl1` written by hand lasts 30 s at most; use `omenctl power pl1`. They go through WMI `0x29`,
 the same call the Hub makes; the EC is only read.
 
 ### The Hub's own fan tables
@@ -975,7 +1047,8 @@ actually runs in Auto is different:
 
 * Three tables per mode: CPU, GPU and the palm rest. The fans follow
   whichever asks for most.
-* Each step has a temperature to go up at and a lower one to come down at.
+* Each step has a temperature to go up at and a lower one to come down at, and
+  a source moves one step every 10 s at most.
 * The CPU reading is smoothed first, so a two-second spike does not move the
   fans.
 
@@ -1042,6 +1115,7 @@ the `on_battery` rule then applies while such an adapter is plugged in, and
 
 ```bash
 omenctl app add cs2 performance 165hz
+omenctl power eco-refresh 60hz   # whenever the profile is low-power; off clears it
 omenctl power battery low-power 60hz
 systemctl --user enable --now omen-session
 ```

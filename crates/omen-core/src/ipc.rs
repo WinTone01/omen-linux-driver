@@ -142,6 +142,12 @@ pub enum Request {
     /// source of truth, so what survives a restart is exactly what the editor
     /// showed - there is no "applied but not saved" state to explain.
     SetCurve(CurveSpec),
+    /// Give the GPU or the palm rest a curve of its own; no points takes it
+    /// away again. Read between points the way the main curve is.
+    SetSourceCurve {
+        source: crate::curve::Source,
+        points: Vec<crate::curve::Point>,
+    },
     /// Go back to the built-in curve (OMEN Gaming Hub's table).
     ResetCurve,
     /// Set the keyboard lighting effect. Saved and re-read the same way a
@@ -210,12 +216,15 @@ pub enum Request {
     /// What to do while GameMode is active.
     SetGameModeRule { rule: crate::power::PowerRule },
     /// The Hub's automatic switches: performance for a game, and a weak
-    /// adapter counted as battery. `None` leaves one as it is.
+    /// adapter counted as battery - and the panel's rate in low-power, where
+    /// 0 clears it. `None` leaves one as it is.
     SetAutomationSwitches {
         #[serde(default)]
         game_performance: Option<bool>,
         #[serde(default)]
         weak_adapter_is_battery: Option<bool>,
+        #[serde(default)]
+        eco_refresh_hz: Option<u32>,
     },
     /// Re-read the config from disk.
     Reload,
@@ -351,6 +360,11 @@ pub struct Snapshot {
     /// running rather than from the file it hopes is being used.
     #[serde(default)]
     pub curve: Option<CurveSpec>,
+    /// The curves the GPU and the palm rest have of their own; empty without.
+    #[serde(default)]
+    pub gpu_curve: Vec<crate::curve::Point>,
+    #[serde(default)]
+    pub surface_curve: Vec<crate::curve::Point>,
     /// The graphics mux, on a machine that has one.
     #[serde(default)]
     pub mux: Option<crate::gpu::mux::Mux>,
@@ -391,6 +405,9 @@ pub struct Snapshot {
     pub weak_adapter_is_battery: bool,
     #[serde(default)]
     pub adapter_weak: bool,
+    /// The panel's refresh rate in low-power, when one is configured.
+    #[serde(default)]
+    pub eco_refresh_hz: Option<u32>,
     /// Whether hp-wmi's automatic mode hands the fans to the EC's curve
     /// (fan::auto_hands_over), so a client can say what "EC default" does.
     #[serde(default)]
@@ -406,6 +423,9 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PowerState {
     pub config: crate::limits::PowerConfig,
+    /// What those settings may be set to on this board.
+    #[serde(default)]
+    pub ranges: Option<crate::limits::PowerRanges>,
     /// Whether this machine has Unleashed at all.
     pub unleashed_supported: bool,
     /// PL1 and the shared CPU+GPU limit as the firmware holds them, watts.

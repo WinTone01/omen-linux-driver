@@ -65,7 +65,29 @@ pub fn report() -> String {
     section(&mut out, "RECENT DECISIONS", decisions());
     section(&mut out, "JOURNAL", journal());
 
-    out
+    let triggers = match &snapshot {
+        Some(s) => s.triggers.clone(),
+        None => crate::config::Config::load(&crate::config::Config::default_path())
+            .map(|c| c.triggers)
+            .unwrap_or_default(),
+    };
+    without_networks(out, triggers.iter().filter_map(|t| t.ssid.as_deref()))
+}
+
+/// Takes the names of the networks a trigger watches for out of the report.
+/// They come in through the configuration, the snapshot and the journal, and
+/// a network name can say where somebody lives.
+fn without_networks<'a>(report: String, names: impl Iterator<Item = &'a str>) -> String {
+    let mut names: Vec<&str> = names.map(str::trim).filter(|n| !n.is_empty()).collect();
+    // Longest first, or "Home" would cut "Home 5G" in half.
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names.into_iter().fold(report, |text, name| {
+        text.replace(&format!("\"{name}\""), "\"(network)\"")
+            .replace(
+                &format!("on the {name} network"),
+                "on the (network) network",
+            )
+    })
 }
 
 fn header(out: &mut String, snapshot: Option<&Snapshot>) {

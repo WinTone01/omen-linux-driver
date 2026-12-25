@@ -20,6 +20,7 @@
 
 use std::path::Path;
 
+use crate::leds::{Rgb, ZONE_COUNT};
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::ControlMode;
@@ -60,6 +61,13 @@ pub struct AppProfile {
     /// daemon runs outside any session. See display.rs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_hz: Option<u32>,
+
+    /// The keyboard's colours while this is open, as `[r, g, b]`: one for
+    /// the whole keyboard, or one for each of the four zones. An effect that
+    /// is running stops for it, and everything goes back when the program
+    /// exits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<[u8; 3]>,
 }
 
 impl AppProfile {
@@ -74,7 +82,23 @@ impl AppProfile {
             return true;
         }
         // comm is truncated; compare what the kernel would have kept.
-        want.len() > COMM_MAX && have == want[..COMM_MAX]
+        // As bytes: the cut can fall inside a letter of a name that is not
+        // ASCII, and slicing the string there would panic.
+        want.len() > COMM_MAX && have.as_bytes() == &want.as_bytes()[..COMM_MAX]
+    }
+
+    /// The colour of every zone, when this asks for any.
+    pub fn zone_colours(&self) -> Option<[Rgb; ZONE_COUNT]> {
+        let rgb = |c: [u8; 3]| Rgb {
+            r: c[0],
+            g: c[1],
+            b: c[2],
+        };
+        match self.zones.len() {
+            1 => Some([rgb(self.zones[0]); ZONE_COUNT]),
+            ZONE_COUNT => Some(std::array::from_fn(|i| rgb(self.zones[i]))),
+            _ => None,
+        }
     }
 
     /// A one-line description, for the CLI and the UI.
@@ -92,6 +116,14 @@ impl AppProfile {
         }
         if let Some(hz) = self.refresh_hz {
             parts.push(format!("{hz} Hz"));
+        }
+        if !self.zones.is_empty() {
+            let colours: Vec<String> = self
+                .zones
+                .iter()
+                .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+                .collect();
+            parts.push(format!("keyboard {}", colours.join(" ")));
         }
         if parts.is_empty() {
             "nothing to apply".into()
@@ -299,7 +331,19 @@ mod tests {
             fan: None,
             curve: None,
             refresh_hz: None,
+            zones: Vec::new(),
         }
+    }
+
+    #[test]
+    fn one_colour_covers_the_keyboard_and_four_are_a_zone_each() {
+        let mut p = profile("cs2");
+        assert!(p.zone_colours().is_none());
+        p.zones = vec![[255, 0, 16]];
+        assert_eq!(p.zone_colours().unwrap()[3].b, 16);
+        assert!(p.summary().contains("keyboard #ff0010"), "{}", p.summary());
+        p.zones = vec![[1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0]];
+        assert_eq!(p.zone_colours().unwrap().map(|c| c.r), [1, 2, 3, 4]);
     }
 
     #[test]
@@ -314,6 +358,14 @@ mod tests {
         let p = profile("ThisIsAVeryLongProcessName");
         assert!(p.matches("thisisaverylong"));
         assert!(!p.matches("thisisaverylon"));
+    }
+
+    #[test]
+    fn a_name_cut_inside_a_character_is_compared_not_sliced() {
+        // The fifteenth byte falls inside a two-byte letter here.
+        let p = profile("abcdefghijklmnışş");
+        assert!(!p.matches("abcdefghijklmn"));
+        assert!(!p.matches("steam"));
     }
 
     #[test]

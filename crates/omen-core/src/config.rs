@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::anim::{Effect, EffectSpec};
 use crate::apps::AppProfile;
-use crate::curve::{self, Curve, Interpolation, Point};
+use crate::curve::{self, Curve, Interpolation, Point, Source};
 use crate::error::{Error, Result};
 use crate::fan::{DEFAULT_MAX_RPM, DEFAULT_MIN_RPM};
 use crate::gpu::DgpuPower;
@@ -139,6 +139,12 @@ pub struct AutomationConfig {
     #[serde(default)]
     pub weak_adapter_is_battery: bool,
 
+    /// The internal panel's refresh rate while the profile is low-power, in
+    /// Hz. The Hub's Eco mode always drops the panel to 60 and puts it back
+    /// on the way out; here it is asked for. Applied by `omenctl session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eco_refresh_hz: Option<u32>,
+
     /// What the OMEN key does.
     ///
     /// On Windows it opens the Gaming Hub, which is what someone pressing it
@@ -218,6 +224,7 @@ impl Default for AutomationConfig {
             gamemode: PowerRule::default(),
             game_performance: true,
             weak_adapter_is_battery: false,
+            eco_refresh_hz: None,
             app_scan_secs: default_app_scan(),
         }
     }
@@ -275,6 +282,17 @@ pub struct FanConfig {
     /// ours. NOT the same as handing control to the EC; see fan::set_idle.
     #[serde(default)]
     pub curve: Vec<Point>,
+
+    /// A curve of the GPU's own. With one, `curve` follows the CPU alone and
+    /// the fans run at whichever asks for most; empty, `curve` follows the
+    /// hotter of the two.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_curve: Vec<Point>,
+
+    /// The same for the palm rest, in its own temperatures. Empty: the palm
+    /// rest does not drive the fans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_curve: Vec<Point>,
 }
 
 /// What decides the fan setpoint.
@@ -371,7 +389,7 @@ fn default_step_rpm() -> u32 {
 }
 fn default_critical() -> f32 {
     // Strix Point's Tjmax is around 100 C. The cutout must sit ABOVE the top
-    // of the curve (95 C), otherwise the curve's most aggressive region can
+    // of the curve (90 C as shipped), otherwise the curve's most aggressive region can
     // never be used - the cutout fires first. See validate().
     97.0
 }
@@ -542,6 +560,8 @@ impl Default for FanConfig {
             step_rpm: default_step_rpm(),
             interpolation: Interpolation::default(),
             curve: Vec::new(),
+            gpu_curve: Vec::new(),
+            surface_curve: Vec::new(),
         }
     }
 }
@@ -565,7 +585,9 @@ impl Config {
             return Ok(Self::default());
         }
         let raw = crate::sysfs::read_string(path)?;
-        let cfg: Self = toml::from_str(&raw).map_err(|e| Error::Curve(format!("{path:?}: {e}")))?;
+        let mut cfg: Self =
+            toml::from_str(&raw).map_err(|e| Error::Curve(format!("{path:?}: {e}")))?;
+        cfg.power.fit(crate::limits::board());
         cfg.validate()?;
         Ok(cfg)
     }
@@ -595,6 +617,14 @@ impl Config {
             }
             crate::display::check_rate(app.refresh_hz)
                 .map_err(|e| Error::Curve(format!("{}: refresh_hz: {e}", app.process)))?;
+            if !app.zones.is_empty() && app.zone_colours().is_none() {
+                return Err(Error::Curve(format!(
+                    "{}: zones takes one colour or {}, got {}",
+                    app.process,
+                    crate::leds::ZONE_COUNT,
+                    app.zones.len()
+                )));
+            }
         }
         for trigger in &self.triggers {
             trigger.check().map_err(Error::Curve)?;
@@ -612,6 +642,8 @@ impl Config {
             crate::display::check_rate(rule.refresh_hz)
                 .map_err(|e| Error::Curve(format!("{what}.refresh_hz: {e}")))?;
         }
+        crate::display::check_rate(self.automation.eco_refresh_hz)
+            .map_err(|e| Error::Curve(format!("eco_refresh_hz: {e}")))?;
         if let Some(limit) = self.battery.charge_limit {
             if !(crate::battery::MIN_LIMIT..=100).contains(&limit) {
                 return Err(Error::Curve(format!(
@@ -621,7 +653,7 @@ impl Config {
             }
         }
         self.power
-            .check()
+            .check(crate::limits::board())
             .map_err(|e| Error::Curve(format!("[power] {e}")))?;
         if self.automation.app_scan_secs == 0 {
             return Err(Error::Curve("app_scan_secs cannot be 0".into()));
@@ -657,7 +689,39 @@ impl Config {
                 self.safety.critical_c
             )));
         }
+        for source in [Source::Gpu, Source::Surface] {
+            let Some(curve) = self
+                .source_curve(source)
+                .map_err(|e| Error::Curve(format!("{}_curve: {e}", source.as_str())))?
+            else {
+                continue;
+            };
+            let top = curve.points().last().map(|p| p.temp_c).unwrap_or_default();
+            if self.safety.critical_c <= top {
+                return Err(Error::Curve(format!(
+                    "critical_c ({:.0} C) must be above the top of {}_curve ({top:.0} C)",
+                    self.safety.critical_c,
+                    source.as_str()
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// The curve a source has of its own, when it has one.
+    pub fn source_curve(&self, source: Source) -> Result<Option<Curve>> {
+        let points = self.source_points(source);
+        if points.is_empty() {
+            return Ok(None);
+        }
+        Curve::with_interpolation(points.clone(), self.fan.interpolation).map(Some)
+    }
+
+    pub fn source_points(&self, source: Source) -> &Vec<Point> {
+        match source {
+            Source::Gpu => &self.fan.gpu_curve,
+            Source::Surface => &self.fan.surface_curve,
+        }
     }
 
     /// The configured curve, or the built-in default when none is given.
@@ -768,6 +832,34 @@ mod tests {
         // effect when it is not - dangerous for a fan curve.
         let r: std::result::Result<Config, _> = toml::from_str("[fan]\nenabld = true\n");
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn a_source_curve_survives_a_round_trip_and_is_checked() {
+        let mut cfg = Config::default();
+        assert!(cfg.source_curve(Source::Gpu).unwrap().is_none());
+        cfg.fan.gpu_curve = Source::Gpu.hub_curve().points().to_vec();
+        cfg.fan.surface_curve = Source::Surface.hub_curve().points().to_vec();
+        cfg.automation.eco_refresh_hz = Some(60);
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        back.validate().unwrap();
+        let gpu = back.source_curve(Source::Gpu).unwrap().unwrap();
+        assert_eq!(gpu.target(80.0), Some(3300));
+
+        cfg.fan.gpu_curve[9].temp_c = 99.0;
+        assert!(cfg.validate().is_err(), "above the critical cutout");
+        cfg.fan.gpu_curve[9] = cfg.fan.gpu_curve[8];
+        assert!(cfg.validate().is_err(), "two points at one temperature");
+    }
+
+    #[test]
+    fn an_application_takes_one_colour_or_four() {
+        let with = |zones: &str| -> Config {
+            toml::from_str(&format!("[[app]]\nprocess = \"cs2\"\nzones = {zones}\n")).unwrap()
+        };
+        assert!(with("[[255, 0, 0]]").validate().is_ok());
+        assert!(with("[[1,2,3],[1,2,3],[1,2,3],[1,2,3]]").validate().is_ok());
+        assert!(with("[[1,2,3],[1,2,3]]").validate().is_err());
     }
 
     #[test]

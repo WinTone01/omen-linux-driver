@@ -921,6 +921,7 @@ input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 1px; }
 .app-row__drop:hover { color: var(--omen-red); }
 .app-add { display: flex; gap: 8px; flex-wrap: wrap; }
 .app-add input { flex: 1 1 180px; font-family: var(--mono); }
+.app-add input[type="color"] { flex: 0 0 36px; padding: 0; }
 
 /* Two controls in one definition cell, right-aligned with the rest. */
 .power-rule { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }

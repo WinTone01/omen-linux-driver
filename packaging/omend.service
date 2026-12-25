@@ -36,6 +36,12 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectHostname=yes
 ProtectClock=yes
+# ProtectClock= implies DeviceAllow=char-rtc r, and one DeviceAllow= is enough
+# to shut every other device out. The OMEN key is read from /dev/input.
+DeviceAllow=char-input r
+# The virtual keyboard that types the macros of 'omenctl keys map'. Opened
+# only when there is one.
+DeviceAllow=/dev/uinput rw
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -56,7 +62,10 @@ ReadWritePaths=/sys/class/hwmon /sys/devices /etc/omen
 # governed by the socket's own permissions (0660, group omen).
 RuntimeDirectory=omend
 RuntimeDirectoryMode=0755
-PrivateNetwork=yes
+# No Internet, in or out: only local sockets, and netlink, which is how iw is
+# told the name of the wireless network on a machine without NetworkManager
+# (the wifi trigger). PrivateNetwork=yes would hide the wireless card itself.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 PrivateTmp=yes
 
 [Install]

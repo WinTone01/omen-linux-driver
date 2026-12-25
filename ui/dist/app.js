@@ -60,6 +60,7 @@ const mockState = {
         performance_tpp_offset_w: 0, min_battery_performance: 10,
         min_battery_unleashed: 40, epp_follows_profile: true,
       },
+      ranges: { pl1_w: [25, 71], surface_c: [44, 54], tpp_offset_max_w: 20 },
       unleashed_supported: true, pl1_w: 55, tpp_w: 45, tpp_base_w: 45,
       surface_c: 38, surface_hot: false, epp: "balance_performance", epp_owner: null,
     },
@@ -68,6 +69,11 @@ const mockState = {
     gamemode_rule: { profile: "performance", fan: { mode: "curve" }, curve: "performance", refresh_hz: 165 },
     hub_tables: null,
     cpu_average_c: null,
+    gpu_curve: [],
+    surface_curve: [],
+    game_performance: true,
+    weak_adapter_is_battery: false,
+    eco_refresh_hz: null,
   },
   daemon_error: null,
   nvidia_powerd: true,
@@ -300,6 +306,24 @@ async function mockInvoke(cmd, args) {
       mockState.curve = args.points;
       mockState.interpolation = args.interpolation;
       return `curve saved (${args.points.length} points)`;
+    case "source_curve_defaults":
+      return {
+        gpu: structuredClone(DEFAULT_CURVE).map((p) => (p.temp_c >= 80 ? { ...p, rpm: 3300 } : p)),
+        surface: [[45, 0], [50, 2400], [55, 3000], [60, 3300], [65, 3300], [70, 3300]]
+          .map(([temp_c, rpm]) => ({ temp_c, rpm })),
+      };
+    case "set_source_curve":
+      mockState.daemon[`${args.source}_curve`] = args.points;
+      return args.points.length
+        ? `${args.source} curve saved (${args.points.length} points)`
+        : `the ${args.source} has no curve of its own`;
+    case "set_automation_switches":
+      if (args.gamePerformance != null) mockState.daemon.game_performance = args.gamePerformance;
+      if (args.weakAdapterIsBattery != null) {
+        mockState.daemon.weak_adapter_is_battery = args.weakAdapterIsBattery;
+      }
+      if (args.ecoRefreshHz != null) mockState.daemon.eco_refresh_hz = args.ecoRefreshHz || null;
+      return "automation saved";
     case "reset_curve":
       mockState.curve = structuredClone(DEFAULT_CURVE);
       return "curve saved (10 points), built-in";
@@ -380,14 +404,17 @@ function setRing(id, percent, cls) {
   if (cls) el.classList.add(cls);
 }
 
+/** Runs a command, says how it went, and returns whether it worked. */
 async function act(fn, okMessage) {
   try {
     const reply = await fn();
     holdUntil = Date.now() + 1200;
     if (okMessage !== null) toast(reply || okMessage);
     await refresh();
+    return true;
   } catch (e) {
     toast(String(e), true);
+    return false;
   }
 }
 
@@ -453,6 +480,7 @@ function selectView(id) {
     else el.classList.toggle("is-active", match);
   });
   $(".main-scroll").scrollTop = 0;
+  delete $("#power-card")?.dataset.dirty;
   renderPageHead(id);
   onViewShown(id);
   // Remembered per machine, not in the settings file: which tab you had open
@@ -587,6 +615,7 @@ $$("#fan-modes button").forEach((b) =>
 );
 
 $("#rpm-range").addEventListener("input", (e) => {
+  holdUntil = Date.now() + 1200;
   $("#rpm-out").textContent = `${e.target.value} RPM`;
 });
 
@@ -660,6 +689,7 @@ $$("#effect-modes button").forEach((b) =>
 );
 
 $("#effect-speed").addEventListener("input", (e) => {
+  holdUntil = Date.now() + 1200;
   $("#effect-speed-out").textContent = e.target.value;
 });
 $("#effect-speed").addEventListener("change", () => {
@@ -695,6 +725,7 @@ $$("#effect-fps button").forEach((b) =>
     act(() => invoke("set_lighting_fps", { fps: Number(b.dataset.fps) }))));
 
 $("#bright-range").addEventListener("input", (e) => {
+  holdUntil = Date.now() + 1200;
   $("#bright-out").textContent = `${e.target.value}%`;
 });
 
@@ -900,7 +931,7 @@ const PROFILE_INFO = {
   },
   unleashed: {
     blurb:
-      "OMEN Gaming Hub's fourth mode: PL1 up to 71 W and the shared " +
+      "OMEN Gaming Hub's fourth mode: PL1 above performance's and the shared " +
       "CPU+GPU limit raised, with the palm rest held under its limit. " +
       "Firmware profile 0x04.",
     icon: "M12 2c1 4 5 5 5 10a5 5 0 0 1-10 0c0-3 2-4 2-7 2 1 3 3 3 5 1-2 0-5 0-8Z",
@@ -999,7 +1030,7 @@ const NS = "http://www.w3.org/2000/svg";
 // spike that made somebody open it - by the time the window is up, the moment
 // has gone. It is seeded from the daemon's own log instead; see seedHistory.
 const HISTORY_MAX = 900;
-const history = { temp: [], fan: [], surface: [], spanSecs: 0 };
+const history = { temp: [], fan: [], surface: [], at: [] };
 
 const TEMP_MIN = 30, TEMP_MAX = 100;
 const FAN_MAX = 4800;
@@ -1043,7 +1074,7 @@ function drawHistory() {
   const hasSurface = history.surface.some((v) => v > 0);
   $("#line-surface").setAttribute("d", hasSurface ? seriesPath(history.surface, TEMP_MIN, TEMP_MAX) : "");
   $("#legend-surface").hidden = !hasSurface;
-  const secs = Math.round(history.spanSecs);
+  const secs = Math.round((history.at.at(-1) ?? 0) - (history.at[0] ?? 0));
   $("#chart-window").textContent =
     secs >= 60 ? `last ${Math.round(secs / 60)} min` : `last ${secs} s`;
 }
@@ -1162,11 +1193,14 @@ function pushHistory(temp, fan, surface) {
   history.temp.push(temp ?? 0);
   history.fan.push(fan ?? 0);
   history.surface.push(surface ?? 0);
-  history.spanSecs += POLL_MS / 1000;
+  // When each point was taken, not a count of polls: a hidden window polls
+  // slower, and a full buffer drops as much time as it adds.
+  history.at.push(Date.now() / 1000);
   while (history.temp.length > HISTORY_MAX) {
     history.temp.shift();
     history.fan.shift();
     history.surface.shift();
+    history.at.shift();
   }
   drawHistory();
   drawSparks();
@@ -1194,7 +1228,8 @@ async function seedHistory() {
   // From the daemon's own clock rather than assumed: its interval is
   // configurable, and a graph labelled "last 30 min" that covers ten is worse
   // than no label.
-  history.spanSecs = Math.max(0, rows[rows.length - 1].uptime_secs - rows[0].uptime_secs);
+  const end = Date.now() / 1000 - rows[rows.length - 1].uptime_secs;
+  history.at = rows.map((r) => end + r.uptime_secs);
   drawHistory();
   drawSparks();
 }
@@ -1291,8 +1326,73 @@ function curveEditing() {
   return draft !== null;
 }
 
+/* Which curve the card shows: the main one, or the one the GPU or the palm
+ * rest can have of its own - what OMEN Gaming Hub's editor calls CPU, GPU and
+ * IR. The fans run at whichever asks for most. */
+let curveSource = "main";
+/* The Hub's tables for the other two, to start from. */
+let sourceDefaults = {};
+
+function ownCurve(source) {
+  return state?.daemon?.[`${source}_curve`] ?? [];
+}
+
+/* The points on the card, and whether they are in force. Without a curve of
+ * its own, the GPU or the palm rest shows what Edit would start from. */
+function shownCurve() {
+  if (curveSource === "main") return { points: state?.curve ?? [], inForce: true };
+  const own = ownCurve(curveSource);
+  return own.length
+    ? { points: own, inForce: true }
+    : { points: sourceDefaults[curveSource] ?? [], inForce: false };
+}
+
+function curveSourceTemp() {
+  const d = state?.daemon;
+  if (curveSource === "gpu") return namedTemp(d, "dgpu") ?? namedTemp(d, "igpu") ?? null;
+  if (curveSource === "surface") return d?.power?.surface_c ?? null;
+  return d?.driver_temp_c;
+}
+
+/* The saved curve and everything around it that depends on the source. */
+function renderCurveCard() {
+  const main = curveSource === "main";
+  const editing = curveEditing();
+  const { points, inForce } = shownCurve();
+
+  for (const b of $$("#curve-source button")) {
+    b.classList.toggle("is-active", b.dataset.source === curveSource);
+    // A draft belongs to one curve; leaving it is what Cancel is for.
+    b.disabled = editing && b.dataset.source !== curveSource;
+  }
+  for (const id of ["#btn-curve-preset-quiet", "#btn-curve-preset-perf",
+                    "#btn-curve-code", "#btn-curve-import"]) {
+    $(id).hidden = !main;
+  }
+  if (!main) $("#curve-import-row").hidden = true;
+  $("#btn-curve-reset").hidden = !main && !inForce;
+  $("#btn-curve-reset").textContent = t(resetArmed ? "Sure?" : main ? "Defaults" : "Remove");
+
+  let help = "";
+  if (main) {
+    help = ownCurve("gpu").length
+      ? "The main curve, read at the CPU's temperature."
+      : "The main curve, read at the hotter of CPU and GPU until the GPU has its own.";
+  } else if (inForce) {
+    help = "In force next to the main curve: the fans run at whichever asks for more.";
+  } else {
+    help = "No curve of its own yet. Shown is OMEN Gaming Hub's table; Edit starts from it, and it applies once saved.";
+  }
+  $("#curve-source-help").textContent = t(help);
+
+  if (editing) return;
+  $("#curve-line").classList.toggle("is-draft", !inForce);
+  const d = state?.daemon;
+  drawCurve(points, state?.interpolation, curveSourceTemp(), inForce ? d?.target_rpm : null);
+}
+
 function startEdit() {
-  const points = state?.curve ?? [];
+  const points = shownCurve().points;
   if (points.length < 2) {
     toast(t("no curve to edit"), true);
     return;
@@ -1319,9 +1419,9 @@ function renderEditor() {
   $("#curve-line").classList.toggle("is-draft", editing);
   // Going back to the built-in table is worth offering without having to
   // enter the editor first - it is the way out of a curve you regret.
-  $("#btn-curve-reset").textContent = t(resetArmed ? "Sure?" : "Defaults");
   $("#btn-curve-reset").classList.toggle("is-armed", resetArmed);
   if (editing) drawCurve(draft, state?.interpolation, null, null);
+  renderCurveCard();
   buildHandles();
 }
 
@@ -1453,8 +1553,14 @@ function bindCurveEditor() {
     const points = draft;
     draft = null;
     dragging = null;
-    act(() => invoke("set_curve", { points, interpolation: state?.interpolation ?? "step" }),
-        "curve saved").then(renderEditor);
+    // A curve the service refuses goes back into the editor: it is still the
+    // drawing somebody made, and the message says what is wrong with it.
+    act(() => (curveSource === "main"
+      ? invoke("set_curve", { points, interpolation: state?.interpolation ?? "step" })
+      : invoke("set_source_curve", { source: curveSource, points })), "curve saved").then((ok) => {
+      if (!ok && draft === null) draft = points;
+      renderEditor();
+    });
   });
 
   // Two clicks, because one misclick would throw away a curve someone spent
@@ -1501,8 +1607,24 @@ function bindCurveEditor() {
     resetArmed = false;
     draft = null;
     dragging = null;
-    act(() => invoke("reset_curve"), "back to the built-in curve").then(renderEditor);
+    (curveSource === "main"
+      ? act(() => invoke("reset_curve"), "back to the built-in curve")
+      : act(() => invoke("set_source_curve", { source: curveSource, points: [] }), "curve removed")
+    ).then(renderEditor);
   });
+
+  $("#curve-source").addEventListener("click", (ev) => {
+    const next = ev.target.closest("button")?.dataset.source;
+    if (!next || next === curveSource || curveEditing()) return;
+    curveSource = next;
+    clearTimeout(resetTimer);
+    resetArmed = false;
+    renderEditor();
+  });
+  invoke("source_curve_defaults").then((tables) => {
+    sourceDefaults = tables;
+    renderCurveCard();
+  }).catch(() => {});
 
   handles.addEventListener("pointerdown", (ev) => {
     const hit = ev.target.closest("circle.handle-hit");
@@ -1562,7 +1684,13 @@ function bindCurveEditor() {
     if (draft.some((p) => Math.abs(p.temp_c - temp) < CURVE_TEMP_STEP)) return;
 
     const below = draft.filter((p) => p.temp_c < temp).pop();
-    draft.push({ temp_c: temp, rpm: below ? Math.max(below.rpm, CURVE_MIN_RPM) : draft[0].rpm });
+    const above = draft.find((p) => p.temp_c > temp);
+    let rpm = below ? below.rpm : draft[0].rpm;
+    if (below && above && below.rpm > 0 && state?.interpolation === "linear") {
+      const part = (temp - below.temp_c) / (above.temp_c - below.temp_c);
+      rpm = Math.round((below.rpm + part * (above.rpm - below.rpm)) / CURVE_RPM_STEP) * CURVE_RPM_STEP;
+    }
+    draft.push({ temp_c: temp, rpm: rpm === 0 ? 0 : Math.max(rpm, CURVE_MIN_RPM) });
     draft.sort((a, b) => a.temp_c - b.temp_c);
     drawCurve(draft, state?.interpolation, null, null);
     buildHandles();
@@ -1591,6 +1719,10 @@ function appSummary(app) {
   if (app.curve) parts.push(curveLabel(app.curve));
   else if (app.fan) parts.push(fanLabel(app.fan));
   if (app.refresh_hz) parts.push(`${app.refresh_hz} Hz`);
+  if (app.zones?.length) {
+    const hex = (c) => "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("");
+    parts.push(`${t("keyboard")} ${app.zones.map(hex).join(" ")}`);
+  }
   return parts.join(" · ") || t("nothing to apply");
 }
 
@@ -1641,12 +1773,14 @@ function renderApps(s) {
 
   fillChoices($("#app-fan"), FAN_CHOICES, "fan");
   fillChoices($("#app-refresh"), REFRESH_CHOICES, "refresh");
+  fillChoices($("#app-light"), LIGHT_CHOICES, "light");
 
   // The profile choices come from the machine, so this cannot offer one the
   // firmware does not have.
   const sel = $("#app-profile");
-  if (sel.dataset.built !== String(s.profile_choices?.length ?? 0)) {
-    sel.dataset.built = String(s.profile_choices?.length ?? 0);
+  const built = `${s.profile_choices?.length ?? 0}:${LANG}`;
+  if (sel.dataset.built !== built) {
+    sel.dataset.built = built;
     sel.replaceChildren();
     const none = document.createElement("option");
     none.value = "";
@@ -1699,19 +1833,25 @@ function bindApps() {
     const profile = $("#app-profile").value || null;
     const fanRaw = $("#app-fan").value;
     const refresh_hz = refreshFromValue($("#app-refresh").value);
-    if (!profile && !fanRaw && !refresh_hz) {
-      toast(t("pick a profile, a fan mode or a refresh rate - otherwise there is nothing to apply"), true);
+    const zones = $("#app-light").value === "color"
+      ? [$("#app-color").value.match(/[0-9a-f]{2}/gi).map((h) => parseInt(h, 16))]
+      : [];
+    if (!profile && !fanRaw && !refresh_hz && !zones.length) {
+      toast(t("pick a profile, a fan mode, a refresh rate or a colour - otherwise there is nothing to apply"), true);
       return;
     }
     const { fan, curve } = fanRuleFromValue(fanRaw);
 
     const apps = (state?.daemon?.apps ?? []).filter(
       (a) => a.process.toLowerCase() !== process.toLowerCase());
-    apps.push({ process, profile, fan, curve, refresh_hz });
+    apps.push({ process, profile, fan, curve, refresh_hz, zones });
     $("#app-process").value = "";
     saveApps(apps, `${process} added`);
   };
 
+  $("#app-light").addEventListener("change", (e) => {
+    $("#app-color").hidden = e.target.value !== "color";
+  });
   $("#btn-app-add").addEventListener("click", add);
   $("#app-process").addEventListener("keydown", (e) => {
     if (e.key === "Enter") add();
@@ -1724,8 +1864,8 @@ function bindApps() {
  * for the same reason: the order is meaningful (first match wins), so an
  * add/remove API would have to express ordering anyway.
  *
- * One entry per condition. Two rules watching the same thing could only
- * disagree, and the second would never fire.
+ * One entry per subject: a new threshold replaces the old one, a second
+ * network or time window stands beside the first.
  */
 
 const TRIGGER_KINDS = [
@@ -1741,7 +1881,30 @@ function triggerKind(when) {
   return TRIGGER_KINDS.find(([id]) => id === when) ?? TRIGGER_KINDS[0];
 }
 
-/** The condition in words - the same wording the daemon and CLI use. */
+/** Whether two entries watch the same thing - Trigger::same_subject. */
+function sameSubject(a, b) {
+  if (a.when !== b.when) return false;
+  if (a.when === "time_between") return a.from === b.from && a.to === b.to;
+  if (a.when === "wifi_ssid") {
+    return (a.ssid ?? "").trim().toLowerCase() === (b.ssid ?? "").trim().toLowerCase();
+  }
+  return true;
+}
+
+/** The daemon's own name for a trigger - Trigger::condition - to tell which
+ *  one is in force. Not for showing: triggerCondition is translated. */
+function triggerName(tr) {
+  switch (tr.when) {
+    case "temp_above": return `above ${tr.value.toFixed(0)} C`;
+    case "battery_below": return `battery below ${tr.value.toFixed(0)}%`;
+    case "idle": return `idle for ${tr.value.toFixed(0)} min`;
+    case "time_between": return `between ${tr.from} and ${tr.to}`;
+    case "wifi_ssid": return `on the ${tr.ssid} network`;
+    default: return "the lid is shut";
+  }
+}
+
+/** The condition in words, in the window's language. */
 function triggerCondition(tr) {
   switch (tr.when) {
     case "temp_above": return `${t("above")} ${Math.round(tr.value)} C`;
@@ -1767,7 +1930,8 @@ function renderTriggers(s) {
   for (const tr of triggers) {
     const condition = triggerCondition(tr);
     const row = document.createElement("div");
-    row.className = "app-row" + (condition === active ? " is-active" : "");
+    const inForce = active !== null && triggerName(tr) === active;
+    row.className = "app-row" + (inForce ? " is-active" : "");
 
     const name = document.createElement("span");
     name.className = "app-row__name";
@@ -1782,10 +1946,10 @@ function renderTriggers(s) {
     drop.title = `Remove ${condition}`;
     drop.textContent = "✕";
     drop.addEventListener("click", () =>
-      saveTriggers(triggers.filter((x) => x.when !== tr.when), `${condition} removed`));
+      saveTriggers(triggers.filter((x) => x !== tr), `${condition} removed`));
 
     row.append(name);
-    if (condition === active) {
+    if (inForce) {
       const badge = document.createElement("span");
       badge.className = "app-row__badge";
       badge.textContent = t("in force");
@@ -1798,16 +1962,18 @@ function renderTriggers(s) {
   // The idle measurement is shown whether or not anything uses it: a rule
   // built on a number you cannot see is a rule you cannot trust.
   const idle = Math.floor((s.daemon?.idle_secs ?? 0) / 60);
+  const running = triggers.find((tr) => triggerName(tr) === active);
   $("#triggers-note").textContent = active
-    ? `${active} ${t("in force")}`
+    ? `${running ? triggerCondition(running) : active} ${t("in force")}`
     : `${t("idle for")} ${idle} ${t("min")}`;
   translatePage(list);
 
   fillChoices($("#trigger-fan"), FAN_CHOICES, "fan");
 
   const kinds = $("#trigger-when");
-  if (!kinds.dataset.built) {
-    kinds.dataset.built = "1";
+  if (kinds.dataset.built !== LANG) {
+    kinds.dataset.built = LANG;
+    kinds.replaceChildren();
     for (const [id, label] of TRIGGER_KINDS) {
       const opt = document.createElement("option");
       opt.value = id;
@@ -1818,8 +1984,9 @@ function renderTriggers(s) {
   }
 
   const sel = $("#trigger-profile");
-  if (sel.dataset.built !== String(s.profile_choices?.length ?? 0)) {
-    sel.dataset.built = String(s.profile_choices?.length ?? 0);
+  const built = `${s.profile_choices?.length ?? 0}:${LANG}`;
+  if (sel.dataset.built !== built) {
+    sel.dataset.built = built;
     sel.replaceChildren();
     const none = document.createElement("option");
     none.value = "";
@@ -1887,8 +2054,9 @@ function bindTriggers() {
 
     const { fan, curve } = fanRuleFromValue(fanRaw);
 
-    const triggers = (state?.daemon?.triggers ?? []).filter((x) => x.when !== when);
-    triggers.push({ when, value, profile, fan, curve, from, to, ssid });
+    const entry = { when, value, profile, fan, curve, from, to, ssid };
+    const triggers = (state?.daemon?.triggers ?? []).filter((x) => !sameSubject(x, entry));
+    triggers.push(entry);
     saveTriggers(triggers, t("trigger added"));
   });
 }
@@ -2059,8 +2227,9 @@ function renderStartupProfile(s) {
   if (!sel) return;
   const choices = s.profile_choices ?? [];
   const current = s.daemon?.startup_profile ?? "";
-  if (sel.dataset.built !== String(choices.length)) {
-    sel.dataset.built = String(choices.length);
+  const built = `${choices.length}:${LANG}`;
+  if (sel.dataset.built !== built) {
+    sel.dataset.built = built;
     sel.replaceChildren();
     const none = document.createElement("option");
     none.value = "";
@@ -2602,6 +2771,12 @@ const REFRESH_CHOICES = [
   ["240", "240 Hz"],
 ];
 
+/* The keyboard while a program runs: as it is, or one colour. */
+const LIGHT_CHOICES = [
+  ["", "keyboard: leave alone"],
+  ["color", "keyboard: one colour"],
+];
+
 function refreshFromValue(v) {
   return v ? Number(v) : null;
 }
@@ -2624,7 +2799,9 @@ function fanRuleFromValue(v) {
   return { fan: fanFromValue(v), curve: null };
 }
 
-function fillChoices(sel, options, built) {
+function fillChoices(sel, options, what) {
+  // The language is part of it: the labels are translated here, once.
+  const built = `${what}:${LANG}`;
   if (sel.dataset.built === built) return;
   sel.dataset.built = built;
   sel.replaceChildren();
@@ -2665,11 +2842,16 @@ function renderPowerRules(s) {
   const ac = s.daemon?.power_ac ?? {};
   const bat = s.daemon?.power_battery ?? {};
   setRuleSelect($("#power-ac-profile"), ac.profile ?? "");
-  setRuleSelect($("#power-ac-fan"), fanRuleValue(ac));
+  setFanSelect($("#power-ac-fan"), ac);
   setRefreshSelect($("#power-ac-refresh"), ac.refresh_hz);
   setRuleSelect($("#power-bat-profile"), bat.profile ?? "");
-  setRuleSelect($("#power-bat-fan"), fanRuleValue(bat));
+  setFanSelect($("#power-bat-fan"), bat);
   setRefreshSelect($("#power-bat-refresh"), bat.refresh_hz);
+
+  fillChoices($("#eco-refresh"), REFRESH_CHOICES, "refresh");
+  setRefreshSelect($("#eco-refresh"), s.daemon?.eco_refresh_hz);
+  $("#weak-adapter").checked = !!s.daemon?.weak_adapter_is_battery;
+  $("#game-performance").checked = !!s.daemon?.game_performance;
 
   const onAc = s.daemon?.on_ac;
   const pct = s.daemon?.battery_percent;
@@ -2680,23 +2862,29 @@ function renderPowerRules(s) {
 }
 
 /* Not while someone is choosing: overwriting an open select mid-decision is
- * what makes a settings page feel haunted. */
-function setRuleSelect(sel, value) {
-  if (document.activeElement !== sel) sel.value = value;
-}
-
-/* A rate set from the command line may not be one of the choices; it is
- * added rather than shown as "leave alone", which saving would then write. */
-function setRefreshSelect(sel, hz) {
+ * what makes a settings page feel haunted.
+ *
+ * A value set from the command line or the file - 2700 RPM, "auto" - may not
+ * be one of the choices. It is added: shown as "leave alone", the next change
+ * to the row would have saved it as that. */
+function setRuleSelect(sel, value, label = value) {
   if (document.activeElement === sel) return;
-  const value = hz ? String(hz) : "";
   if (value && ![...sel.options].some((o) => o.value === value)) {
     const opt = document.createElement("option");
     opt.value = value;
-    opt.textContent = `${value} Hz`;
+    opt.textContent = label;
     sel.append(opt);
   }
   sel.value = value;
+}
+
+function setFanSelect(sel, rule) {
+  const value = fanRuleValue(rule);
+  setRuleSelect(sel, value, /^\d+$/.test(value) ? `fan: ${value} RPM` : `fan: ${value}`);
+}
+
+function setRefreshSelect(sel, hz) {
+  setRuleSelect(sel, hz ? String(hz) : "", `${hz} Hz`);
 }
 
 /* One rule from its three selects. */
@@ -2720,6 +2908,16 @@ function bindPowerRules() {
                     "#power-bat-profile", "#power-bat-fan", "#power-bat-refresh"]) {
     $(id).addEventListener("change", send);
   }
+
+  const switches = (args) => act(() => invoke("set_automation_switches", {
+    gamePerformance: null, weakAdapterIsBattery: null, ecoRefreshHz: null, ...args,
+  }));
+  $("#eco-refresh").addEventListener("change", (e) =>
+    switches({ ecoRefreshHz: refreshFromValue(e.target.value) ?? 0 }));
+  $("#weak-adapter").addEventListener("change", (e) =>
+    switches({ weakAdapterIsBattery: e.target.checked }));
+  $("#game-performance").addEventListener("change", (e) =>
+    switches({ gamePerformance: e.target.checked }));
 }
 
 /* ── GameMode ────────────────────────────────────────────────────
@@ -2738,7 +2936,7 @@ function renderGameMode(s) {
 
   const rule = s.daemon?.gamemode_rule ?? {};
   setRuleSelect($("#gamemode-profile"), rule.profile ?? "");
-  setRuleSelect($("#gamemode-fan"), fanRuleValue(rule));
+  setFanSelect($("#gamemode-fan"), rule);
   setRefreshSelect($("#gamemode-refresh"), rule.refresh_hz);
   $("#gamemode-note").textContent = s.daemon?.gamemode ? t("a game is running") : "";
 }
@@ -2992,7 +3190,7 @@ function renderMux(s) {
   if (!mux) return;
 
   const box = $("#mux-cards");
-  const key = mux.supported.join(",");
+  const key = `${mux.supported.join(",")}:${LANG}`;
   if (box.dataset.built !== key) {
     box.dataset.built = key;
     box.replaceChildren();
@@ -3178,8 +3376,23 @@ function renderPower(s) {
   if (p.battery_drain) parts.push(t("held down for the battery"));
   $("#power-limits-note").textContent = parts.join(" · ");
 
-  // Not while somebody is dragging: the poll would yank the slider back.
-  if (card.contains(document.activeElement) && card.dataset.dirty) return;
+  // Not over changes that are not saved yet: the poll would yank the slider
+  // back. They are dropped by leaving the page - see selectView.
+  if (card.dataset.dirty) return;
+  // HP's ranges for this board, before the values: a range input clamps what
+  // it is given. An older daemon sends none and the page's own stand.
+  if (p.ranges) {
+    const { pl1_w, surface_c, tpp_offset_max_w } = p.ranges;
+    for (const [id, [min, max]] of [
+      ["#pw-pl1", pl1_w],
+      ["#pw-surface", surface_c],
+      ["#pw-tpp-u", [0, tpp_offset_max_w]],
+      ["#pw-tpp-p", [0, tpp_offset_max_w]],
+    ]) {
+      $(id).min = min;
+      $(id).max = max;
+    }
+  }
   for (const [id, key, unit] of POWER_FIELDS) {
     $(id).value = p.config[key];
     $(`${id}-out`).textContent = `${p.config[key]}${unit}`;
@@ -3203,8 +3416,11 @@ function bindPower() {
   $("#btn-power-save").addEventListener("click", () => {
     const power = { epp_follows_profile: $("#pw-epp").checked };
     for (const [id, key] of POWER_FIELDS) power[key] = Number($(id).value);
-    delete card.dataset.dirty;
-    act(() => invoke("set_power", { power }));
+    act(async () => {
+      const reply = await invoke("set_power", { power });
+      delete card.dataset.dirty;
+      return reply;
+    });
   });
 }
 
@@ -3316,9 +3532,7 @@ async function refresh() {
   pushHistory(d?.driver_temp_c, d?.fan1_rpm, d?.power?.surface_c);
   // While the editor is open the chart belongs to the draft. Redrawing the
   // saved curve here would undo a drag every two seconds.
-  if (!curveEditing()) {
-    drawCurve(state.curve, state.interpolation, d?.driver_temp_c, d?.target_rpm);
-  }
+  renderCurveCard();
   const forced = state.daemon?.curve_preset;
   const hubRule = forced === "hub";
   $("#curve-forced").hidden = !forced;
@@ -3387,6 +3601,12 @@ function setVisible(next) {
   // whether there is anything to watch for.
   startPolling();
 }
+
+/* How the window was started: `--tab`, or hidden in the tray. */
+invoke("startup").then((s) => {
+  if (s?.tab && $(`.device-link[data-view="${s.tab}"]`)) selectView(s.tab);
+  if (s?.hidden) setVisible(false);
+}).catch(() => {});
 
 /* `omen-ui --tab graphics`, from a launcher or a shortcut. */
 window.__TAURI__?.event?.listen?.("omen://open-tab", (e) => {

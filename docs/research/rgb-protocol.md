@@ -249,13 +249,17 @@ needs no `ioremap` and is the more portable of the two.
 
 ### Fn+F4
 
-The firmware flips the switch on Fn+F4 by itself. If it raises a WMI event
-for it, that goes to `hp-wmi`, which owns the event GUID and has a case for
-`0x0D` (`HPWMI_BACKLIT_KB_BRIGHTNESS`) that does nothing - whether this
-machine sends it at all has not been measured. Either way this module cannot
-listen for it.
-Instead it asks LM04 every two seconds (module parameter `poll_ms`) and
-reports a change through the LED class's `brightness_hw_changed`, which is
+The firmware flips the switch on Fn+F4 by itself. The DSDT has two events
+that carry the new level: `_Q63` sends `0x0D` with `BKBB`, on 8D24 and 8E35,
+and `_Q6F` sends `0x1D` with `0x..21AA`, on 8D24 only. Which of them the key
+raises has not been measured. Both go to `hp-wmi`, which owns the event GUID,
+does nothing with the first and has no key for the second; this module cannot
+listen for them.
+
+So it looks. LM04 returns `LBRT` and nothing else, and `LBRT` is declared at
+`0xEFC` of the mapped EC RAM on both boards, so there it is read directly,
+every 250 ms. On another board LM04 is asked every two seconds (module
+parameter `poll_ms`). The module reports a change through the LED class's `brightness_hw_changed`, which is
 what desktop on-screen indicators follow.
 
 ## 6. Brightness is the driver's, not the hardware's

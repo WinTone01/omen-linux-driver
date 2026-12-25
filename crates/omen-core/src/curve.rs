@@ -297,6 +297,120 @@ pub fn default_curve() -> Curve {
     .expect("the built-in default curve must be valid")
 }
 
+/// What a curve of its own can follow, next to the main one.
+///
+/// OMEN Gaming Hub's custom fan control draws three curves - CPU, GPU and the
+/// palm rest - and runs the fans at whichever asks for most. Here the main
+/// curve follows the hotter of CPU and GPU until the GPU is given its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Gpu,
+    Surface,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gpu => "gpu",
+            Self::Surface => "surface",
+        }
+    }
+
+    /// Where [`HOT_FLOOR_RPM`] begins for this source.
+    pub fn hot_from_c(self) -> f32 {
+        match self {
+            Self::Gpu => HOT_FROM_C,
+            Self::Surface => 50.0,
+        }
+    }
+
+    /// The Hub's own starting table for this source, on 8D24.
+    ///
+    /// As with [`default_curve`], the idle region is ours: the Hub's table
+    /// holds 1800 RPM all the way down (the palm rest's from 30 C, which a
+    /// laptop is always above), and the machine would never be silent.
+    pub fn hub_curve(self) -> Curve {
+        let p = |temp_c: f32, rpm: u32| Point { temp_c, rpm };
+        let points = match self {
+            Self::Gpu => vec![
+                p(45.0, 0),
+                p(50.0, 1800),
+                p(55.0, 1800),
+                p(60.0, 1800),
+                p(65.0, 1800),
+                p(70.0, 2400),
+                p(75.0, 2400),
+                p(80.0, 3300),
+                p(85.0, 3300),
+                p(90.0, 3300),
+            ],
+            Self::Surface => vec![
+                p(45.0, 0),
+                p(50.0, 2400),
+                p(55.0, 3000),
+                p(60.0, 3300),
+                p(65.0, 3300),
+                p(70.0, 3300),
+            ],
+        };
+        Curve::with_interpolation(points, Interpolation::Step)
+            .expect("the built-in source curves must be valid")
+    }
+}
+
+/// The least a hand-drawn curve may ask for once it is hot: the lower bound
+/// the Hub's editor holds a CPU or GPU point to from 75 C up, on 8D24 and
+/// 8E35 alike.
+pub const HOT_FLOOR_RPM: u32 = 2900;
+/// Where that begins for the CPU and the GPU.
+pub const HOT_FROM_C: f32 = 75.0;
+
+/// Raises a drawn curve to the Hub's lower bounds: `min_rpm` wherever the
+/// fans turn at all, and [`HOT_FLOOR_RPM`] from `hot_from` up.
+///
+/// Raised rather than refused, which is what the Hub's editor does with a
+/// point dragged too low. A curve whose points happen to straddle `hot_from`
+/// gets one there, or it would hold its last cool value into the hot region.
+///
+/// For curves people draw. The built-in tables are HP's own and dip under the
+/// bound (2400 RPM at 75-85 C) - the Hub runs them as they are too, and only
+/// applies the bound once somebody edits one.
+pub fn raise_to_floor(curve: &Curve, hot_from: f32, min_rpm: u32, max_rpm: u32) -> Result<Curve> {
+    let floor = HOT_FLOOR_RPM.min(max_rpm);
+    let mut points: Vec<Point> = curve
+        .points()
+        .iter()
+        .map(|p| Point {
+            temp_c: p.temp_c,
+            rpm: if p.temp_c >= hot_from {
+                p.rpm.max(floor)
+            } else if p.rpm != 0 {
+                p.rpm.max(min_rpm)
+            } else {
+                0
+            },
+        })
+        .collect();
+    let raised = Curve::with_interpolation(points.clone(), curve.interpolation())?;
+    if raised.target(hot_from).unwrap_or(0) < floor {
+        points.push(Point {
+            temp_c: hot_from,
+            rpm: floor,
+        });
+    }
+    Curve::with_interpolation(points, curve.interpolation())
+}
+
+/// Whether these are the points of a curve that ships with this project.
+pub fn is_built_in(points: &[Point]) -> bool {
+    PRESETS
+        .iter()
+        .filter_map(|(name, _)| preset(name))
+        .chain([Source::Gpu.hub_curve(), Source::Surface.hub_curve()])
+        .any(|c| c.points() == points)
+}
+
 /// A curve as one line of text, for pasting into a chat window.
 ///
 /// Why this exists: curves get shared, and the two obvious ways both fail.
@@ -336,7 +450,9 @@ pub mod code {
             curve
                 .points()
                 .iter()
-                .map(|p| format!("{:.0}={}", p.temp_c, p.rpm / EC_STEP_RPM))
+                // The temperature in full: 72.4 and 72.6 rounded are one
+                // temperature twice. The speed up, as the governor does.
+                .map(|p| format!("{}={}", p.temp_c, p.rpm.div_ceil(EC_STEP_RPM)))
                 .collect::<Vec<_>>()
                 .join(",")
         );
@@ -406,7 +522,7 @@ pub mod code {
                 .map_err(|_| Error::Curve(format!("{rpm:?} is not a speed")))?;
             parsed.push(Point {
                 temp_c,
-                rpm: hundreds * EC_STEP_RPM,
+                rpm: hundreds.saturating_mul(EC_STEP_RPM),
             });
         }
 
@@ -500,6 +616,14 @@ mod tests {
     }
 
     #[test]
+    fn a_code_keeps_fractions_and_never_rounds_a_speed_down() {
+        let p = |temp_c, rpm| Point { temp_c, rpm };
+        let curve = Curve::new(vec![p(72.4, 1850), p(72.6, 2400)]).unwrap();
+        let back = code::decode(&code::encode(&curve)).unwrap();
+        assert_eq!(back.points(), &[p(72.4, 1900), p(72.6, 2400)]);
+    }
+
+    #[test]
     fn every_preset_is_a_valid_curve() {
         for (name, _) in PRESETS {
             let curve = preset(name).unwrap_or_else(|| panic!("{name} is not a curve"));
@@ -532,6 +656,61 @@ mod tests {
         assert!(!is_rule_curve("loud"));
         assert_eq!(rule_curve_label("hub"), "OMEN Gaming Hub fan");
         assert_eq!(rule_curve_label("quiet"), "quiet curve");
+    }
+
+    fn drawn(points: &[(f32, u32)], how: Interpolation) -> Curve {
+        let points = points
+            .iter()
+            .map(|&(temp_c, rpm)| Point { temp_c, rpm })
+            .collect();
+        Curve::with_interpolation(points, how).unwrap()
+    }
+
+    #[test]
+    fn a_drawn_curve_never_runs_slow_when_hot() {
+        for how in [Interpolation::Step, Interpolation::Linear] {
+            for points in [
+                &[(45.0, 0), (60.0, 1800), (90.0, 1800)][..],
+                // No point in the hot region at all.
+                &[(40.0, 0), (60.0, 1000)],
+                // Straddling it, and one right on it.
+                &[(70.0, 2000), (80.0, 3000)],
+                &[(70.0, 3500), (75.0, 3500), (90.0, 4800)],
+                &[(76.0, 0), (90.0, 0)],
+            ] {
+                let c = raise_to_floor(&drawn(points, how), HOT_FROM_C, 1800, 4800).unwrap();
+                for t in 750..1100 {
+                    let t = t as f32 / 10.0;
+                    assert!(
+                        c.target(t).unwrap_or(0) >= HOT_FLOOR_RPM,
+                        "{points:?} at {t}"
+                    );
+                }
+                for t in 0..75 {
+                    assert!(c.target(t as f32).is_none_or(|r| r >= 1800));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_curve_already_above_the_floor_is_left_alone() {
+        let ok = drawn(
+            &[(45.0, 0), (60.0, 2000), (75.0, 3000), (90.0, 4800)],
+            Interpolation::Step,
+        );
+        let same = raise_to_floor(&ok, HOT_FROM_C, 1800, 4800).unwrap();
+        assert_eq!(same.points(), ok.points());
+    }
+
+    #[test]
+    fn the_shipped_curves_are_recognised() {
+        assert!(is_built_in(default_curve().points()));
+        assert!(is_built_in(preset("quiet").unwrap().points()));
+        assert!(is_built_in(Source::Surface.hub_curve().points()));
+        let mut edited = default_curve().points().to_vec();
+        edited[3].rpm += 100;
+        assert!(!is_built_in(&edited));
     }
 
     #[test]

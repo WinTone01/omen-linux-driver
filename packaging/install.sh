@@ -17,21 +17,42 @@ say() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
 die() { printf '\033[31mERROR:\033[0m %s\n' "$1" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || die "run with sudo"
-command -v cargo >/dev/null || die "cargo is missing. Install rust."
 
+# install.sh has built everything as the user by now, and says so. Building
+# again here would be as root: sudo's PATH has no rustup, and a machine
+# without a webview could not build the window it was told to leave out.
+GUI=${OMEN_GUI:-1}
 say "1. Building"
-cargo build --release
+if [ "${OMEN_BUILT:-0}" = 1 ]; then
+  echo "  already built"
+else
+  command -v cargo >/dev/null || die "cargo is missing. Install rust."
+  if [ "$GUI" = 1 ]; then
+    cargo build --release
+  else
+    cargo build --release --workspace --exclude omen-ui
+  fi
+fi
 
 say "2. Binaries"
 install -Dm755 target/release/omend   /usr/bin/omend
 install -Dm755 target/release/omenctl /usr/bin/omenctl
-install -Dm755 target/release/omen-ui /usr/bin/omen-ui
-echo "  omend, omenctl, omen-ui -> /usr/bin"
+echo "  omend, omenctl -> /usr/bin"
+if [ "$GUI" = 1 ]; then
+  install -Dm755 target/release/omen-ui /usr/bin/omen-ui
+  echo "  omen-ui -> /usr/bin"
+fi
 
 say "3. Configuration"
-# -b keeps a backup: the fan curve is the one file a user is likely to have
-# edited, and silently overwriting it would be rude.
-install -Dm644 -b packaging/omend.toml        /etc/omen/omend.toml
+# Never over an existing one: every curve, rule and profile saved from the
+# window or omenctl lives in this file. (install -b was not enough - the second
+# run overwrote the backup with the defaults too.)
+if [ -e /etc/omen/omend.toml ]; then
+  install -Dm644 packaging/omend.toml         /etc/omen/omend.toml.new
+  echo "  /etc/omen/omend.toml kept; the shipped one is next to it as omend.toml.new"
+else
+  install -Dm644 packaging/omend.toml         /etc/omen/omend.toml
+fi
 install -Dm644 packaging/omend.service        /etc/systemd/system/omend.service
 install -Dm644 packaging/omen-sysusers.conf   /usr/lib/sysusers.d/omen.conf
 # omen-modules.conf used to load ec_sys at boot for the GPU temperature.
@@ -43,8 +64,10 @@ install -Dm644 packaging/99-omen-leds.rules   /etc/udev/rules.d/99-omen-leds.rul
 install -Dm755 packaging/omen-sleep.sh        /usr/lib/systemd/system-sleep/omen
 install -Dm644 packaging/omen-session.service  /usr/lib/systemd/user/omen-session.service
 install -Dm644 packaging/mangohud-omen.conf    /usr/share/omen-control/mangohud-omen.conf
-install -Dm644 packaging/dev.wintone.omen-control.desktop \
-  /usr/share/applications/dev.wintone.omen-control.desktop
+if [ "$GUI" = 1 ]; then
+  install -Dm644 packaging/dev.wintone.omen-control.desktop \
+    /usr/share/applications/dev.wintone.omen-control.desktop
+fi
 install -Dm644 ui/src-tauri/icons/icon.png    /usr/share/icons/hicolor/512x512/apps/omen-control.png
 install -Dm644 ui/src-tauri/icons/128x128.png /usr/share/icons/hicolor/128x128/apps/omen-control.png
 install -Dm644 ui/src-tauri/icons/32x32.png   /usr/share/icons/hicolor/32x32/apps/omen-control.png
@@ -58,7 +81,9 @@ systemctl daemon-reload
 udevadm control --reload
 udevadm trigger -s leds
 gtk-update-icon-cache -q /usr/share/icons/hicolor 2>/dev/null || true
-systemctl enable --now omend
+systemctl enable omend
+# restart, not start: an upgrade would otherwise leave the old binary running.
+systemctl restart omend
 
 say "5. One thing left for you"
 TARGET_USER=${SUDO_USER:-}
@@ -76,5 +101,5 @@ cat <<TXT
   The 8D24 hp-wmi patch is not installed by this script. Without it there is
   no pwm1 and omend will not start:
 
-    bash $HERE/../kernel/hp-wmi-8d24/build-module.sh --install
+    bash $HERE/kernel/hp-wmi-8d24/build-module.sh --install
 TXT

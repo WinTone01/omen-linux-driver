@@ -32,6 +32,11 @@ use tauri::{
 use omen_core::ipc::{client, ControlMode, Request, Response, Snapshot};
 use omen_core::leds::{LedState, Leds, Rgb};
 
+/// The page asked for with `--tab`, until the page has loaded and asks.
+static STARTUP_TAB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Whether the window was hidden before the page could be told.
+static STARTED_HIDDEN: AtomicBool = AtomicBool::new(false);
+
 /// Whether the tray icon actually came up.
 ///
 /// Closing to the tray is only safe if there is a tray to close to. Without
@@ -253,6 +258,22 @@ fn daemon_hint(e: &client::ClientError) -> Option<String> {
     Some(text.to_owned())
 }
 
+/// How this window was started. Asked for by the page: an event sent during
+/// setup goes out before the page is listening, and is lost.
+#[derive(Debug, Serialize)]
+struct Startup {
+    tab: Option<String>,
+    hidden: bool,
+}
+
+#[tauri::command]
+fn startup() -> Startup {
+    Startup {
+        tab: STARTUP_TAB.get().cloned(),
+        hidden: STARTED_HIDDEN.load(Ordering::Relaxed),
+    }
+}
+
 #[tauri::command]
 fn get_state() -> UiState {
     let (daemon, daemon_error, daemon_hint) = snapshot();
@@ -383,6 +404,27 @@ fn set_curve(points: Vec<CurvePoint>, interpolation: String) -> Result<String, S
     }))
 }
 
+/// Gives the GPU or the palm rest a curve of its own; no points takes it away.
+#[tauri::command]
+fn set_source_curve(
+    source: omen_core::curve::Source,
+    points: Vec<omen_core::curve::Point>,
+) -> Result<String, String> {
+    talk(Request::SetSourceCurve { source, points })
+}
+
+/// OMEN Gaming Hub's own tables for those two, which is what the editor
+/// starts from when there is no curve yet.
+#[tauri::command]
+fn source_curve_defaults() -> std::collections::HashMap<&'static str, Vec<omen_core::curve::Point>>
+{
+    use omen_core::curve::Source;
+    [Source::Gpu, Source::Surface]
+        .into_iter()
+        .map(|s| (s.as_str(), s.hub_curve().points().to_vec()))
+        .collect()
+}
+
 /// Keyboard effects belong to the daemon, not to this process: an effect has
 /// to keep running when the window is closed.
 #[tauri::command]
@@ -473,7 +515,21 @@ fn set_power_rules(
     talk(Request::SetPowerRules { on_ac, on_battery })
 }
 
-/// A machine setting, not a window one: it changes what happens at the next
+/// Performance for a game, a weak adapter counted as battery, and the panel's
+/// rate in low-power (0 clears it). What is left out stays as it is.
+#[tauri::command]
+fn set_automation_switches(
+    game_performance: Option<bool>,
+    weak_adapter_is_battery: Option<bool>,
+    eco_refresh_hz: Option<u32>,
+) -> Result<String, String> {
+    talk(Request::SetAutomationSwitches {
+        game_performance,
+        weak_adapter_is_battery,
+        eco_refresh_hz,
+    })
+}
+
 /// What the OMEN key does. A machine setting: the daemon is what watches the
 /// key, and it watches it whether or not this window is open.
 #[tauri::command]
@@ -481,7 +537,8 @@ fn set_omen_key(action: String) -> Result<String, String> {
     talk(Request::SetOmenKey { action })
 }
 
-/// boot, for everyone.
+/// The profile selected at boot. A machine setting, not a window one: it
+/// applies to everyone.
 #[tauri::command]
 fn set_startup_profile(profile: Option<String>) -> Result<String, String> {
     talk(Request::SetStartupProfile { profile })
@@ -842,6 +899,7 @@ fn show_window(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        STARTED_HIDDEN.store(false, Ordering::Relaxed);
         // Resume polling, and refresh at once: the readings on screen are as
         // old as the time it spent hidden.
         let _ = window.emit("omen://visible", true);
@@ -1001,8 +1059,8 @@ fn main() {
 
             // The first instance honours --tab too, so the flag behaves the
             // same whether or not the app was already open.
-            if let (Some(tab), Some(window)) = (&tab, app.get_webview_window("main")) {
-                let _ = window.emit("omen://open-tab", tab.clone());
+            if let Some(tab) = &tab {
+                let _ = STARTUP_TAB.set(tab.clone());
             }
 
             // Starting hidden is only offered when there is a tray to be
@@ -1011,6 +1069,7 @@ fn main() {
             if HAS_TRAY.load(Ordering::Relaxed) && settings::Settings::load().start_hidden {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
+                    STARTED_HIDDEN.store(true, Ordering::Relaxed);
                 }
             }
             Ok(())
@@ -1034,6 +1093,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            startup,
             set_power,
             set_fan_algorithm,
             set_gamemode_rule,
@@ -1042,6 +1102,8 @@ fn main() {
             reload_config,
             set_curve,
             set_curve_preset,
+            set_source_curve,
+            source_curve_defaults,
             clean_fans,
             set_lighting_options,
             reset_curve,
@@ -1056,6 +1118,7 @@ fn main() {
             set_startup_profile,
             set_omen_key,
             set_power_rules,
+            set_automation_switches,
             firmware,
             firmware_refresh,
             get_settings,

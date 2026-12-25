@@ -30,6 +30,9 @@ pub enum Ask {
     /// Used for "off on battery"; the brightness to restore is remembered
     /// here rather than in the config, because it is a runtime fact.
     Backlight(bool),
+    /// Hold these colours - a program's own - until told otherwise. `None`
+    /// puts back what was there: the colours, or the effect.
+    Hold(Option<[Rgb; ZONE_COUNT]>),
 }
 
 /// Handle to the lighting thread. Dropping it stops the thread and restores
@@ -70,7 +73,7 @@ impl Lighting {
 
                 loop {
                     let spec = cfg.spec();
-                    let wait = if spec.effect == Effect::None {
+                    let wait = if spec.effect == Effect::None || painter.held.is_some() {
                         // Nothing to draw: block until the configuration
                         // changes rather than wake ten times a second to do
                         // nothing.
@@ -94,11 +97,19 @@ impl Lighting {
 
                     match rx.recv_timeout(wait) {
                         Ok(Ask::Configure(next)) => {
-                            painter.reconfigure(&cfg, &next);
+                            // Colours being held stay; hold(None) picks up
+                            // whatever is configured by then.
+                            if painter.held.is_none() {
+                                painter.reconfigure(&cfg, &next);
+                            }
                             cfg = *next;
                             due = Instant::now();
                         }
                         Ok(Ask::Backlight(on)) => painter.set_backlight(on),
+                        Ok(Ask::Hold(zones)) => {
+                            painter.hold(zones, &cfg);
+                            due = Instant::now();
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         // The daemon is going away.
                         Err(RecvTimeoutError::Disconnected) => {
@@ -122,6 +133,11 @@ impl Lighting {
     /// Turns the backlight off or back on, for the battery rule.
     pub fn backlight(&self, on: bool) {
         let _ = self.tx.send(Ask::Backlight(on));
+    }
+
+    /// Holds a program's colours, or lets go of them.
+    pub fn hold(&self, zones: Option<[Rgb; ZONE_COUNT]>) {
+        let _ = self.tx.send(Ask::Hold(zones));
     }
 
     /// Whether the keyboard is dark. `None` when there is no keyboard.
@@ -163,9 +179,17 @@ struct Painter {
     /// Brightness before the backlight was switched off, so turning it back
     /// on returns to what it was rather than to an arbitrary full.
     saved_brightness: Option<u8>,
+    /// The battery rule has switched the backlight off, so it is the rule's
+    /// to switch back on. Without this the rule lit a keyboard - at full -
+    /// that nobody had darkened, at every start on mains.
+    rule_dark: bool,
+    /// The rule has asked for something before.
+    rule_asked: bool,
     /// Whether the zones' own brightness has been pinned at full for this
     /// effect. After that a frame writes colours only - see set_intensity.
     pinned: bool,
+    /// A program's colours, while they are being held.
+    held: Option<[Rgb; ZONE_COUNT]>,
 }
 
 impl Painter {
@@ -176,7 +200,10 @@ impl Painter {
             saved: None,
             last: None,
             saved_brightness: None,
+            rule_dark: false,
+            rule_asked: false,
             pinned: false,
+            held: None,
         }
     }
 
@@ -226,7 +253,11 @@ impl Painter {
     /// on at that level (the hardware switch is on/off, and the levels are
     /// produced by scaling the colours - see the driver).
     fn set_backlight(&mut self, on: bool) {
+        let first = !std::mem::replace(&mut self.rule_asked, true);
         if on {
+            if !std::mem::take(&mut self.rule_dark) {
+                return;
+            }
             let level = self.saved_brightness.take().unwrap_or(100);
             if let Err(e) = self.leds.set_brightness(level) {
                 debug!("could not turn the backlight on: {e}");
@@ -236,6 +267,10 @@ impl Painter {
         if self.saved_brightness.is_none() {
             self.saved_brightness = self.leds.brightness().filter(|b| *b > 0);
         }
+        // Already dark: somebody's choice, and it stays theirs when the
+        // charger comes back - except at the start, when it is as likely the
+        // rule of the daemon that ran before this one.
+        self.rule_dark |= self.saved_brightness.is_some() || first;
         if let Err(e) = self.leds.set_brightness(0) {
             debug!("could not turn the backlight off: {e}");
         }
@@ -268,6 +303,33 @@ impl Painter {
             self.started = Instant::now();
             self.last = None;
             info!("lighting: {}", new.effect);
+        }
+    }
+
+    fn hold(&mut self, zones: Option<[Rgb; ZONE_COUNT]>, cfg: &LightingConfig) {
+        if let Some(zones) = zones {
+            // Does nothing over an effect or an earlier hold: what is saved
+            // then is already what was there before either.
+            self.save();
+            for (i, c) in zones.iter().enumerate() {
+                if let Err(e) = self.leds.set_zone(i, *c) {
+                    debug!("could not colour zone {i}: {e}");
+                }
+            }
+            self.held = Some(zones);
+            info!("lighting: a program's own colours");
+            return;
+        }
+        if self.held.take().is_none() {
+            return;
+        }
+        info!("lighting: back to what was there");
+        self.last = None;
+        self.pinned = false;
+        if cfg.effect == Effect::None {
+            self.restore();
+        } else {
+            self.started = Instant::now();
         }
     }
 

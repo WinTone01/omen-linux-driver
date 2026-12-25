@@ -1085,7 +1085,8 @@ fn power(snapshot: &DaemonView) -> Section {
         let asks = s.apps.iter().any(|a| a.refresh_hz.is_some())
             || [&s.power_ac, &s.power_battery, &s.gamemode_rule]
                 .iter()
-                .any(|r| r.refresh_hz.is_some());
+                .any(|r| r.refresh_hz.is_some())
+            || s.eco_refresh_hz.is_some();
         let title = "Refresh rate helper";
         checks.push(if !asks {
             Check::new(
@@ -1149,6 +1150,15 @@ fn power(snapshot: &DaemonView) -> Section {
                 Verdict::Ok,
                 "automatic mode gives the fans to the EC's curve within seconds, and a \
                  setpoint of 0 stops them",
+            )
+        } else if crate::fan::hp_wmi_fixes() == 2 {
+            Check::new(
+                "ec_handover",
+                title,
+                Verdict::Ok,
+                "automatic mode gives the fans to the EC's curve within seconds, and a \
+                 setpoint of 0 stops them. This build of hp-wmi is from before Fn+P could \
+                 reach Unleashed; ./install.sh rebuilds it",
             )
         } else if crate::fan::auto_hands_over() {
             Check::new(

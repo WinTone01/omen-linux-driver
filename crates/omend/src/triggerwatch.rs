@@ -96,7 +96,13 @@ impl TriggerWatch {
     }
 
     /// One evaluation. Returns what the loop should do about the fan.
-    pub fn poll(&mut self, list: &[Trigger], now: &Reading, mode: ControlMode) -> Actions {
+    pub fn poll(
+        &mut self,
+        list: &[Trigger],
+        now: &Reading,
+        mode: ControlMode,
+        curve: Option<&str>,
+    ) -> Actions {
         let index = triggers::active(list, now, self.engaged);
         self.engaged = index;
 
@@ -111,13 +117,13 @@ impl TriggerWatch {
                 },
             )
         });
-        self.inner.poll(holding, mode)
+        self.inner.poll(holding, mode, curve)
     }
 
     /// Lets go of whatever is applied - used when an application profile
     /// takes over, which outranks every trigger.
-    pub fn release(&mut self, mode: ControlMode) -> Actions {
+    pub fn release(&mut self, mode: ControlMode, curve: Option<&str>) -> Actions {
         self.engaged = None;
-        self.inner.poll(None, mode)
+        self.inner.poll(None, mode, curve)
     }
 }

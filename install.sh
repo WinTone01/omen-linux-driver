@@ -233,9 +233,9 @@ hp_wmi_is_ours() {
 # Whether the loaded hp_wmi has the current 8D24 changes (fix-auto.sh), which
 # only matter on 8D24: without them "automatic" stops the fans for two
 # minutes, a pwm of 0 cannot stop them, and a power change in performance
-# writes a 0 W PL1. Revision 2 is the one that does all of it; a build with
-# only firmware_auto is revision 1.
-OMEN_FIXES=2
+# writes a 0 W PL1. Revision 2 does all of that, 3 also takes Fn+P to
+# Unleashed; a build with only firmware_auto is revision 1.
+OMEN_FIXES=3
 hp_wmi_needs_auto_fix() {
     [ "$(cat /sys/class/dmi/id/board_name 2>/dev/null)" = 8D24 ] || return 1
     local rev
@@ -332,7 +332,7 @@ install_userspace() {
         # project's [patch], say) is not read - see packaging/PKGBUILD.
         ( cd / && cargo build "${args[@]}" --manifest-path "$REPO/Cargo.toml" ) ||
             die "the build failed"
-        if ( cd "$REPO" && sudo bash packaging/install.sh ); then
+        if ( cd "$REPO" && sudo env OMEN_BUILT=1 OMEN_GUI="$BUILD_GUI" bash packaging/install.sh ); then
             ok "installed"
         else
             die "installing the files failed"
@@ -383,6 +383,17 @@ enable_service() {
     fi
 }
 
+# Drops every registered version of a DKMS module. 'dkms remove' wants the
+# version named, so they are read from its own list first; the separator after
+# the name is a slash or a comma, depending on the dkms.
+remove_dkms() {
+    local version
+    while read -r version; do
+        sudo dkms remove -m "$1" -v "$version" --all >/dev/null 2>&1 || true
+        sudo rm -rf "/usr/src/$1-$version"
+    done < <(dkms status -m "$1" 2>/dev/null | sed -n "s|^$1[/,] *\\([^,: ]*\\).*|\\1|p" | sort -u)
+}
+
 uninstall() {
     STEPS=3
     banner
@@ -396,25 +407,39 @@ uninstall() {
 
     step "Removing packages"
     if have pacman; then
-        if sudo pacman -Rns --noconfirm omen-control omen-kbd-rgb-dkms 2>/dev/null; then
-            ok "packages removed"
-        else
-            info "nothing to remove with pacman"
-        fi
+        # One at a time: pacman removes nothing at all when one of the names
+        # is not installed. Without -n, which would delete the configuration.
+        local pkg
+        for pkg in omen-control omen-kbd-rgb-dkms; do
+            pacman -Qq "$pkg" >/dev/null 2>&1 || continue
+            if sudo pacman -Rs --noconfirm "$pkg"; then
+                ok "$pkg removed"
+            else
+                warn "$pkg could not be removed"
+            fi
+        done
     else
         sudo rm -f /usr/bin/{omend,omenctl,omen-ui} \
+                   /etc/systemd/system/omend.service \
                    /usr/lib/systemd/system/omend.service \
+                   /usr/lib/sysusers.d/omen.conf \
+                   /usr/lib/modprobe.d/omen.conf \
+                   /usr/lib/modules-load.d/omen-kbd-rgb.conf \
+                   /etc/udev/rules.d/99-omen-leds.rules \
+                   /usr/share/icons/hicolor/{512x512,128x128,32x32}/apps/omen-control.png \
                    /usr/lib/systemd/system-sleep/omen \
                    /usr/lib/systemd/user/omen-session.service \
                    /usr/share/omen-control/mangohud-omen.conf \
                    /usr/share/applications/dev.wintone.omen-control.desktop
         ok "files removed"
     fi
-    sudo dkms remove -m omen-kbd-rgb --all >/dev/null 2>&1 || true
-    sudo dkms remove -m hp-wmi-8d24 --all >/dev/null 2>&1 || true
+    remove_dkms omen-kbd-rgb
+    remove_dkms hp-wmi-8d24
+    sudo systemctl daemon-reload
 
     step "What is left"
-    info "/etc/omen/omend.toml and the 'omen' group are kept on purpose."
+    info "/etc/omen and the 'omen' group are kept on purpose. pacman renames an"
+    info "edited configuration to omend.toml.pacsave."
     info "Remove them by hand if you are done: sudo rm -rf /etc/omen"
     printf '\n'
     exit 0

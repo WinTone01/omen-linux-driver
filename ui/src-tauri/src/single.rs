@@ -115,6 +115,9 @@ fn show(app: &tauri::AppHandle, tab: Option<String>) {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
+            // Same as the tray's: a page told it was hidden polls slowly
+            // until it is told otherwise.
+            let _ = window.emit("omen://visible", true);
             if let Some(tab) = tab {
                 let _ = window.emit("omen://open-tab", tab);
             }

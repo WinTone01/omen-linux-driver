@@ -418,6 +418,12 @@
                 <button class="btn btn--sm btn--accent" id="btn-curve-save" hidden>Save</button>
               </div>
             </div>
+            <div class="seg-4 seg-4--two" id="curve-source">
+              <button data-source="main">CPU</button>
+              <button data-source="gpu">GPU</button>
+              <button data-source="surface">Palm rest</button>
+            </div>
+            <p class="hint" id="curve-source-help"></p>
             <svg class="chart chart--curve" id="curve-chart" viewBox="0 0 600 190">
               <g class="chart-grid" id="curve-grid"></g>
               <path class="chart-line chart-line--curve" id="curve-line" d=""/>
@@ -520,6 +526,8 @@
               <select id="app-profile"></select>
               <select id="app-fan"></select>
               <select id="app-refresh"></select>
+              <select id="app-light"></select>
+              <input type="color" id="app-color" value="#e81123" hidden>
               <button class="btn btn--sm" id="btn-app-add">Add</button>
             </div>
           </div>
@@ -577,6 +585,10 @@
                 <select id="power-bat-fan"></select>
                 <select id="power-bat-refresh"></select>
               </dd>
+              <dt>Whenever the profile is low-power</dt>
+              <dd class="power-rule"><select id="eco-refresh"></select></dd>
+              <dt>Count a weak adapter as battery</dt>
+              <dd><label class="switch"><input type="checkbox" id="weak-adapter"><span></span></label></dd>
             </dl>
             <p class="hint">
               A refresh rate is applied by a helper in your desktop session, because
@@ -613,6 +625,8 @@
                 <select id="gamemode-fan"></select>
                 <select id="gamemode-refresh"></select>
               </dd>
+              <dt>Performance profile when nothing is chosen here</dt>
+              <dd><label class="switch"><input type="checkbox" id="game-performance"><span></span></label></dd>
             </dl>
           </div>
 

@@ -42,6 +42,9 @@ pub struct Actions {
     /// A named curve to run, or - when a rule ends and we had set one -
     /// `Some(None)` meaning "put the configured curve back".
     pub curve: Option<Option<String>>,
+    /// The platform profile was written here, so whatever watches for
+    /// somebody else changing it should take the new one as given.
+    pub wrote_profile: bool,
 }
 
 /// How the logs read. The events are the same, the English is not: a program
@@ -73,6 +76,9 @@ impl Voice {
 struct Previous {
     mode: ControlMode,
     profile: Option<String>,
+    /// The named curve in force, when a less specific rule (the power
+    /// source's) had set one.
+    curve: Option<String>,
 }
 
 /// What we changed it to, so we can tell whether anyone has since disagreed.
@@ -109,30 +115,26 @@ impl Takeover {
             .and_then(|(_, _, applied)| applied.profile.as_deref())
     }
 
-    /// Takes over what `other` remembered as the state before it, when both
-    /// hold. For a rule that replaces another mid-way - an application
-    /// profile arriving while GameMode's rule holds - so that the end of it
-    /// goes back to what was there before either, not to the other rule's
-    /// setting.
-    pub fn inherit_previous(&mut self, other: &Takeover) {
-        if let (Some((_, previous, _)), Some((_, theirs, _))) =
-            (self.active.as_mut(), other.active.as_ref())
-        {
-            previous.profile = theirs.profile.clone();
-        }
-    }
-
     /// One evaluation. `holding` is the rule that should be in force now -
     /// its name and what it wants - or `None` when nothing should be.
     ///
-    /// `mode` is the daemon's current fan mode, which is both what gets
-    /// remembered as "before" and what tells us whether our own setting is
-    /// still in place.
-    pub fn poll(&mut self, holding: Option<(String, Want)>, mode: ControlMode) -> Actions {
+    /// `mode` and `curve` are the daemon's current fan mode and named curve,
+    /// which are both what gets remembered as "before" and what tells us
+    /// whether our own settings are still in place.
+    ///
+    /// A less specific rule must be let go of BEFORE a more specific one is
+    /// polled: released afterwards, it would find its own setting still in
+    /// place whenever the two ask for the same thing, and take it away.
+    pub fn poll(
+        &mut self,
+        holding: Option<(String, Want)>,
+        mode: ControlMode,
+        curve: Option<&str>,
+    ) -> Actions {
         match (self.active.as_ref().map(|(n, _, _)| n.clone()), holding) {
             (None, None) => Actions::default(),
 
-            (None, Some((name, want))) => self.take_over(name, want, mode),
+            (None, Some((name, want))) => self.take_over(name, want, mode, curve),
 
             // The same rule as last time: leave everything alone, so the user
             // can still override it while it holds.
@@ -141,22 +143,37 @@ impl Takeover {
             // A different rule applies now. Restore first, so what the second
             // one captures as "before" is the real before.
             (Some(_), Some((name, want))) => {
-                let restore = self.restore(mode);
-                let mut actions = self.take_over(name, want, restore.mode.unwrap_or(mode));
+                let restore = self.restore(mode, curve);
+                let before = match &restore.curve {
+                    Some(back) => back.as_deref(),
+                    None => curve,
+                };
+                let mut actions = self.take_over(name, want, restore.mode.unwrap_or(mode), before);
                 if actions.mode.is_none() {
                     actions.mode = restore.mode;
                 }
+                if actions.curve.is_none() {
+                    actions.curve = restore.curve;
+                }
+                actions.wrote_profile |= restore.wrote_profile;
                 actions
             }
 
-            (Some(_), None) => self.restore(mode),
+            (Some(_), None) => self.restore(mode, curve),
         }
     }
 
-    fn take_over(&mut self, name: String, want: Want, mode: ControlMode) -> Actions {
+    fn take_over(
+        &mut self,
+        name: String,
+        want: Want,
+        mode: ControlMode,
+        curve: Option<&str>,
+    ) -> Actions {
         let previous = Previous {
             mode,
             profile: PlatformProfile::discover().and_then(|p| p.get().ok()),
+            curve: curve.map(str::to_owned),
         };
 
         let mut applied = Applied {
@@ -167,6 +184,9 @@ impl Takeover {
 
         if let Some(target) = &want.profile {
             match PlatformProfile::discover() {
+                _ if crate::shared::read_only() => {
+                    info!("{name}: would select the {target} profile (only observing)");
+                }
                 Some(pp) if pp.choices().iter().any(|c| c == target) => match pp.set(target) {
                     Ok(()) => applied.profile = Some(target.clone()),
                     Err(e) => warn!("{name}: could not set profile {target}: {e}"),
@@ -195,13 +215,24 @@ impl Takeover {
         Actions {
             mode: applied.mode,
             curve: applied.curve.map(Some),
+            wrote_profile: applied.profile.is_some(),
         }
     }
 
-    fn restore(&mut self, mode: ControlMode) -> Actions {
+    fn restore(&mut self, mode: ControlMode, curve: Option<&str>) -> Actions {
         let Some((name, previous, applied)) = self.active.take() else {
             return Actions::default();
         };
+
+        // The curve first, on its own terms. Nobody can choose a named curve
+        // by hand, so one of ours still in force is never somebody's newer
+        // decision, whatever happened to the mode or the profile - and left
+        // there it would drive the fans until the next reload.
+        let curve = applied
+            .curve
+            .as_deref()
+            .filter(|ours| curve.is_some_and(|now| now.eq_ignore_ascii_case(ours)))
+            .map(|_| previous.curve.clone());
 
         // Did anyone disagree with us while it held? If the fan mode is no
         // longer what we set, or the platform profile is not, then the user
@@ -218,13 +249,18 @@ impl Takeover {
                 "{}; leaving the settings alone - they were changed since",
                 self.voice.released(&name)
             );
-            return Actions::default();
+            return Actions {
+                curve,
+                ..Actions::default()
+            };
         }
 
+        let mut wrote_profile = false;
         if applied.profile.is_some() {
             if let (Some(pp), Some(want)) = (PlatformProfile::discover(), &previous.profile) {
-                if let Err(e) = pp.set(want) {
-                    warn!("could not restore the {want} profile: {e}");
+                match pp.set(want) {
+                    Ok(()) => wrote_profile = true,
+                    Err(e) => warn!("could not restore the {want} profile: {e}"),
                 }
             }
         }
@@ -236,8 +272,8 @@ impl Takeover {
         );
         Actions {
             mode: applied.mode.map(|_| previous.mode),
-            // Only put the curve back if we were the ones who changed it.
-            curve: applied.curve.map(|_| None),
+            curve,
+            wrote_profile,
         }
     }
 }
@@ -280,16 +316,21 @@ mod tests {
         let actions = t.poll(
             Some(("cs2".into(), want("performance"))),
             ControlMode::Curve,
+            None,
         );
         assert_eq!(actions.mode, Some(ControlMode::Max));
         assert_eq!(t.active(), Some("cs2"));
 
         // Still holding: nothing is re-applied, so a manual change sticks.
-        let actions = t.poll(Some(("cs2".into(), want("performance"))), ControlMode::Max);
+        let actions = t.poll(
+            Some(("cs2".into(), want("performance"))),
+            ControlMode::Max,
+            None,
+        );
         assert_eq!(actions.mode, None);
 
         // Released while our setting is still in place -> put the old one back.
-        let actions = t.poll(None, ControlMode::Max);
+        let actions = t.poll(None, ControlMode::Max, None);
         assert_eq!(actions.mode, Some(ControlMode::Curve));
         assert_eq!(t.active(), None);
     }
@@ -300,9 +341,10 @@ mod tests {
         t.poll(
             Some(("above 85 C".into(), want("performance"))),
             ControlMode::Curve,
+            None,
         );
         // The user asked for something else while it held.
-        let actions = t.poll(None, ControlMode::Auto);
+        let actions = t.poll(None, ControlMode::Auto, None);
         assert_eq!(actions.mode, None, "their choice is newer than ours");
     }
 
@@ -314,17 +356,20 @@ mod tests {
             fan: None,
             curve: None,
         };
-        t.poll(Some(("steam".into(), no_curve)), ControlMode::Curve);
-        assert!(t.poll(None, ControlMode::Curve).curve.is_none());
+        t.poll(Some(("steam".into(), no_curve)), ControlMode::Curve, None);
+        assert!(t.poll(None, ControlMode::Curve, None).curve.is_none());
 
         let with_curve = Want {
             profile: None,
             fan: None,
             curve: Some("quiet".into()),
         };
-        let actions = t.poll(Some(("steam".into(), with_curve)), ControlMode::Curve);
+        let actions = t.poll(Some(("steam".into(), with_curve)), ControlMode::Curve, None);
         assert_eq!(actions.curve, Some(Some("quiet".into())));
-        assert_eq!(t.poll(None, ControlMode::Curve).curve, Some(None));
+        assert_eq!(
+            t.poll(None, ControlMode::Curve, Some("quiet")).curve,
+            Some(None)
+        );
     }
 
     #[test]
@@ -333,12 +378,74 @@ mod tests {
         t.poll(
             Some(("the lid is shut".into(), want("low-power"))),
             ControlMode::Curve,
+            None,
         );
         let actions = t.poll(
             Some(("above 85 C".into(), want("performance"))),
             ControlMode::Max,
+            None,
         );
         assert_eq!(t.active(), Some("above 85 C"));
         assert_eq!(actions.mode, Some(ControlMode::Max));
+    }
+
+    fn curve(name: &str) -> Want {
+        Want {
+            curve: Some(name.into()),
+            ..Want::default()
+        }
+    }
+
+    #[test]
+    fn a_curve_goes_back_to_the_one_the_power_rule_had_set() {
+        let mut t = Takeover::new(Voice::App);
+        t.poll(
+            Some(("cs2".into(), curve("cool"))),
+            ControlMode::Curve,
+            Some("quiet"),
+        );
+        let actions = t.poll(None, ControlMode::Curve, Some("cool"));
+        assert_eq!(actions.curve, Some(Some("quiet".into())));
+    }
+
+    #[test]
+    fn a_curve_does_not_outlive_its_rule_when_the_mode_was_changed_by_hand() {
+        let mut t = Takeover::new(Voice::App);
+        let both = Want {
+            fan: Some(ControlMode::Curve),
+            ..curve("cool")
+        };
+        t.poll(Some(("cs2".into(), both)), ControlMode::Curve, None);
+        let actions = t.poll(None, ControlMode::Max, Some("cool"));
+        assert_eq!(actions.mode, None, "the mode is theirs");
+        assert_eq!(actions.curve, Some(None), "the curve was ours");
+    }
+
+    #[test]
+    fn a_rule_without_a_curve_does_not_keep_the_last_rules() {
+        let mut t = Takeover::new(Voice::App);
+        t.poll(
+            Some(("cs2".into(), curve("cool"))),
+            ControlMode::Curve,
+            None,
+        );
+        let actions = t.poll(
+            Some(("steam".into(), want("balanced"))),
+            ControlMode::Curve,
+            Some("cool"),
+        );
+        assert_eq!(actions.curve, Some(None));
+    }
+
+    #[test]
+    fn a_curve_edited_since_is_left_alone() {
+        let mut t = Takeover::new(Voice::App);
+        t.poll(
+            Some(("cs2".into(), curve("cool"))),
+            ControlMode::Curve,
+            None,
+        );
+        // An edit drops the named curve at once.
+        assert_eq!(t.poll(None, ControlMode::Curve, None).curve, None);
     }
 }

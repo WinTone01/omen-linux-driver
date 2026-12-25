@@ -1,6 +1,6 @@
 //! What follows the profile beyond the fans: Unleashed's limits, the shared
-//! CPU+GPU limit, the battery floor, the CPU's EPP hint, and the two loops
-//! OMEN Gaming Hub runs on mains.
+//! CPU+GPU limit, the battery floor, the CPU's EPP hint, and the loops OMEN
+//! Gaming Hub runs on mains.
 //!
 //! Everything but the loops is edge-driven, like the GPU boost next to it in
 //! the main loop: settings are written when the profile (or the power source)
@@ -15,10 +15,14 @@
 //!
 //! * the palm-rest limit, on the Hub's thirty-second cycle - PL1 down while
 //!   the surface is too hot, and the GPU held back;
-//! * the battery drain - PL1 down a watt a second while the battery
+//! * the battery drain - PL1 down a watt every two seconds while the battery
 //!   discharges with the charger in, below a threshold.
 //!
-//! The PL1 written is the lower of the two.
+//! The PL1 written is the lower of the two. It is also written again every
+//! thirty seconds when it has not moved, as the Hub does: the firmware or
+//! another program can change PL1 without anything here noticing. So on mains
+//! PL1 is the one setting that does not stay as set by hand in sysfs; Unleashed's
+//! has a setting (`omenctl power pl1`).
 
 use std::time::{Duration, Instant};
 
@@ -39,6 +43,8 @@ pub struct Ctx<'a> {
     /// The battery is discharging. On mains: the adapter is not keeping up.
     pub discharging: Option<bool>,
     pub surface: Option<f32>,
+    /// The CPU's temperature, which decides how fast PL1 is given back.
+    pub cpu: Option<f32>,
     pub read_only: bool,
     /// A rule in force (an application, GameMode, a trigger) selected
     /// Unleashed, and nobody has asked for another profile through us since.
@@ -70,6 +76,10 @@ struct Run {
     last_tick: Instant,
     /// The PL1 as last written, by the profile change or by the loops.
     pl1: u8,
+    /// When it is next written whether it moved or not.
+    next_write: Instant,
+    /// Somebody else changing it has been reported once.
+    told: bool,
     /// cTGP and Dynamic Boost before the palm-rest limit held the GPU back.
     gpu_before: Option<(bool, bool)>,
     /// The slowdown temperature was lowered and has to go back.
@@ -106,6 +116,9 @@ const ECHO_WINDOW: Duration = Duration::from_secs(15);
 
 /// How often Unleashed is put back for a rule that holds it, at most.
 const HOLD_EVERY: Duration = Duration::from_secs(10);
+
+/// How often PL1 is written again when it has not moved.
+const PL1_AGAIN: Duration = Duration::from_secs(platform::PL1_RAISE_SECS as u64);
 
 impl PowerControl {
     pub fn new() -> Self {
@@ -311,16 +324,19 @@ impl PowerControl {
         // The loops: on mains only, as in the Hub, and only where PL1 is
         // ours to move.
         if ctx.on_ac == Some(true) && limits::pl1().is_some() {
-            if let Some(l) = SurfaceLimits::for_profile(to, ctx.cfg) {
+            let board = limits::board();
+            if let Some(l) = SurfaceLimits::for_profile(board, to, ctx.cfg) {
                 let now = Instant::now();
                 self.run = Some(Run {
                     profile: to.to_owned(),
                     surface: SurfaceGuard::new(l),
-                    drain: DrainGuard::new(l.max_w),
+                    drain: DrainGuard::new(board, &l),
                     drain_threshold: SurfaceLimits::drain_threshold(to, ctx.cfg),
                     next_surface: now + Duration::from_secs(platform::SURFACE_CYCLE_SECS),
                     last_tick: now,
                     pl1: l.max_w,
+                    next_write: now + PL1_AGAIN,
+                    told: false,
                     gpu_before: None,
                     slowed: false,
                 });
@@ -345,8 +361,8 @@ impl PowerControl {
             _ => None,
         }
         .map(|offset| {
-            let base = limits::tpp_default().unwrap_or(platform::TPP_MIN_W);
-            limits::tpp_raised(base, offset)
+            let base = limits::tpp_default().unwrap_or(platform::TPP_DESIGN_W);
+            limits::board().tpp_raised(base, offset)
         });
 
         let want = match (raised, self.tpp_raised, self.tpp_base) {
@@ -394,19 +410,23 @@ impl PowerControl {
     }
 
     /// One tick of the loops: the battery every tick, the palm rest when its
-    /// cycle is due, and PL1 written when the lower of the two moves.
+    /// cycle is due, and PL1 written when the lower of the two moves or it is
+    /// time to write it again.
     fn run_cycle(&mut self, ctx: &Ctx<'_>, out: &mut Outcome) {
         let Some(run) = self.run.as_mut() else { return };
         let now = Instant::now();
         let secs = now.duration_since(run.last_tick).as_secs_f32();
         run.last_tick = now;
+        let raise_w = platform::pl1_raise_w(ctx.cpu);
 
         let mut surface_moved = None;
         if let Some(surface) = ctx.surface {
             if now >= run.next_surface {
                 run.next_surface = now + Duration::from_secs(platform::SURFACE_CYCLE_SECS);
                 let before = run.surface.pl1();
-                let step = run.surface.cycle(surface.round().clamp(0.0, 255.0) as u8);
+                let step = run
+                    .surface
+                    .cycle(surface.round().clamp(0.0, 255.0) as u8, raise_w);
                 if step.pl1 != before {
                     surface_moved = Some(surface);
                 }
@@ -416,7 +436,7 @@ impl PowerControl {
         let was_limiting = run.drain.limiting();
         if let (Some(percent), Some(discharging)) = (ctx.battery, ctx.discharging) {
             run.drain
-                .step(discharging, percent, run.drain_threshold, secs);
+                .step(discharging, percent, run.drain_threshold, secs, raise_w);
         }
         match (was_limiting, run.drain.limiting()) {
             (false, true) => info!(
@@ -443,10 +463,29 @@ impl PowerControl {
                 debug!("{}: PL1 {} -> {want} W", run.profile, run.pl1);
             }
             match limits::set_pl1(want) {
-                Ok(()) => run.pl1 = want,
+                Ok(()) => {
+                    run.pl1 = want;
+                    run.next_write = now + PL1_AGAIN;
+                }
                 Err(e) => out
                     .problems
                     .push(format!("could not set PL1 to {want} W: {e}")),
+            }
+        } else if now >= run.next_write {
+            run.next_write = now + PL1_AGAIN;
+            if let Some(found) = limits::pl1().filter(|w| *w != want) {
+                // Once a run: a program that keeps writing its own would
+                // otherwise fill the log twice a minute.
+                if !std::mem::replace(&mut run.told, true) {
+                    info!(
+                        "{}: PL1 was changed to {found} W by something else - back to {want} W",
+                        run.profile
+                    );
+                }
+            }
+            if let Err(e) = limits::set_pl1(want) {
+                out.problems
+                    .push(format!("could not set PL1 to {want} W: {e}"));
             }
         }
 
@@ -513,6 +552,24 @@ impl PowerControl {
             }
         }
         changed
+    }
+
+    /// On the way out: what the loops were holding down goes back. Nothing
+    /// is left running to give it back later, and the GPU's slowdown
+    /// temperature is not something the next start would know was lowered.
+    pub fn shutdown(&mut self) {
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+        let mut out = Outcome::default();
+        Self::release_gpu(&mut run, &mut out);
+        let full = run.surface.limits().max_w;
+        if run.pl1 != full {
+            match limits::set_pl1(full) {
+                Ok(()) => info!("{}: PL1 back to {full} W", run.profile),
+                Err(e) => warn!("could not put PL1 back to {full} W: {e}"),
+            }
+        }
     }
 
     fn end_run(&mut self, out: &mut Outcome) {

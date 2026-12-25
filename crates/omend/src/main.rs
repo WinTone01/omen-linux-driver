@@ -12,6 +12,7 @@
 mod appwatch;
 mod guard;
 mod hotkey;
+mod keymap;
 mod lighting;
 mod powerctl;
 mod server;
@@ -28,7 +29,7 @@ use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
 
 use omen_core::config::{Config, FanAlgorithm};
-use omen_core::curve::Governor;
+use omen_core::curve::{Governor, Source};
 use omen_core::fan::Fan;
 use omen_core::gpu;
 use omen_core::ipc::{ControlMode, CurveSpec, Snapshot};
@@ -152,6 +153,9 @@ fn run(args: Args) -> Result<()> {
     // record for the same reason: a record rewritten while the daemon held
     // the fan must not leave the fan in manual mode on the way out.
     if args.restore_auto {
+        // Before the fan, which may not be there.
+        let _ = omen_core::limits::set_fn_p_unleashed(false);
+        keymap::restore();
         let fan = match Fan::discover(
             omen_core::fan::DEFAULT_MIN_RPM,
             omen_core::fan::DEFAULT_MAX_RPM,
@@ -261,6 +265,7 @@ fn run(args: Args) -> Result<()> {
     }
 
     let read_only = args.dry_run || !cfg.fan.enabled;
+    shared::set_read_only(read_only, args.dry_run);
     if !cfg.fan.enabled {
         warn!("fan.enabled = false - the curve is not being run, only observed");
     }
@@ -315,6 +320,8 @@ fn run(args: Args) -> Result<()> {
     // What the backlight rule last asked for, so it is only asked again when
     // the answer changes.
     let mut backlight_state: Option<bool> = None;
+    // The program's keyboard colours, last handed to the lighting thread.
+    let mut zones_state = None;
 
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -322,8 +329,15 @@ fn run(args: Args) -> Result<()> {
             .with_context(|| format!("could not install a handler for signal {sig}"))?;
     }
 
+    // Keys with something else to do. Not for --once and --dry-run, like the
+    // OMEN key above.
+    let mut keys = (!args.once && !args.dry_run).then(keymap::Keys::default);
+
     loop {
         rt.tick(&shared, &args.config);
+        if let Some(Err(e)) = keys.as_mut().map(|k| k.tick()) {
+            rt.problem(format!("keys: {e}"));
+        }
         *omen_key.lock().unwrap_or_else(|e| e.into_inner()) = rt.cfg.automation.omen_key;
 
         if let (Some(lights), Some(cfg)) = (lights.as_ref(), rt.take_lighting_change()) {
@@ -335,10 +349,20 @@ fn run(args: Args) -> Result<()> {
         // back on while on battery should be able to keep it on.
         let want_backlight = rt.backlight_wanted();
         if want_backlight != backlight_state {
-            if let (Some(lights), Some(on)) = (lights.as_ref(), want_backlight) {
-                lights.backlight(on);
+            // The setting being switched off ends the rule: a keyboard it had
+            // darkened is lit again.
+            if let Some(lights) = lights.as_ref() {
+                lights.backlight(want_backlight.unwrap_or(true));
             }
             backlight_state = want_backlight;
+        }
+
+        let want_zones = rt.wanted_zones();
+        if want_zones != zones_state {
+            if let Some(lights) = lights.as_ref() {
+                lights.hold(want_zones);
+            }
+            zones_state = want_zones;
         }
 
         rt.remember_zones(lights.as_ref(), &args.config);
@@ -362,6 +386,13 @@ fn run(args: Args) -> Result<()> {
     }
 
     info!("shutting down");
+    rt.power.shutdown();
+    if !read_only {
+        let _ = omen_core::limits::set_fn_p_unleashed(false);
+    }
+    if keys.is_some() {
+        keymap::restore();
+    }
     let _ = std::fs::remove_file(omen_core::ipc::socket_path());
     // `keeper` drops here and returns the fan to automatic.
     Ok(())
@@ -487,6 +518,8 @@ struct Runtime {
     thermal: Thermal,
     cfg: Config,
     governor: Governor,
+    /// The curves the GPU and the palm rest have of their own.
+    source_governors: Vec<(Source, Governor)>,
     emergency: Option<Emergency>,
     /// When the fans were first seen stopped while hot. `None` means they are
     /// either moving or the machine is cool.
@@ -517,7 +550,7 @@ struct Runtime {
     curve_preset: Option<String>,
     /// A dust-clearing run: full power until this passes, then back to the
     /// mode that was in force when it started.
-    cleaning: Option<(Instant, ControlMode)>,
+    cleaning: Option<Instant>,
     /// When the keyboard colours were last compared with the remembered set.
     zones_checked: Instant,
     /// Set when the hardware disagrees with our last setpoint, with the
@@ -539,6 +572,8 @@ struct Runtime {
     apps_scanned: Instant,
     /// When the current setpoint was last written, for the keep-alive.
     applied_at: Instant,
+    /// Write the setpoint again on this pass, before the keep-alive is due.
+    rewrite: bool,
     gpu: gpu::Watch,
     /// Both tachometers, read once at the top of each tick.
     ///
@@ -588,6 +623,25 @@ struct Runtime {
     started: Instant,
 }
 
+/// A governor for each source that has a curve of its own.
+fn source_governors(cfg: &Config) -> omen_core::error::Result<Vec<(Source, Governor)>> {
+    let mut all = Vec::new();
+    for source in [Source::Gpu, Source::Surface] {
+        if let Some(curve) = cfg.source_curve(source)? {
+            all.push((
+                source,
+                Governor::new(
+                    curve,
+                    cfg.fan.hysteresis_c,
+                    cfg.min_dwell(),
+                    cfg.fan.step_rpm,
+                ),
+            ));
+        }
+    }
+    Ok(all)
+}
+
 impl Runtime {
     fn new(
         fan: Option<Fan>,
@@ -602,11 +656,13 @@ impl Runtime {
             cfg.min_dwell(),
             cfg.fan.step_rpm,
         );
+        let source_governors = source_governors(&cfg)?;
         Ok(Self {
             fan,
             thermal,
             cfg,
             governor,
+            source_governors,
             emergency: None,
             stall_since: None,
             mode: ControlMode::Curve,
@@ -632,6 +688,7 @@ impl Runtime {
             // starting while a game is already open should notice it.
             apps_scanned: Instant::now() - Duration::from_secs(3600),
             applied_at: Instant::now(),
+            rewrite: false,
             gpu: gpu::Watch::new(),
             rpms: (None, None),
             caps: None,
@@ -651,6 +708,13 @@ impl Runtime {
             game: takeover::Takeover::new(takeover::Voice::App),
             started: Instant::now(),
         })
+    }
+
+    fn reset_curves(&mut self) {
+        self.governor.reset();
+        for (_, g) in &mut self.source_governors {
+            g.reset();
+        }
     }
 
     fn log_curve(&self) {
@@ -693,6 +757,10 @@ impl Runtime {
                         None,
                         Duration::from_secs(0),
                     );
+                } else if self.emergency.is_some() {
+                    // guard() needs a temperature to run, so full power is
+                    // held from here - and tried again if it did not take.
+                    self.apply(Applied::Max, "emergency");
                 }
                 None
             }
@@ -922,13 +990,20 @@ impl Runtime {
                 } else {
                     format!("we drive the fan in manual, the hardware reports {mode}")
                 };
-                if self.drift.as_deref() != Some(message.as_str()) {
+                let news = self.drift.is_none();
+                if news {
                     warn!("the fan setpoint did not stick: {message}");
                 }
                 self.drift = Some(message);
-                // Write it again from scratch. The keep-alive would get there
-                // within ten seconds; there is no reason to wait once we know.
-                self.applied = Applied::Unknown;
+                // Write it again now: the keep-alive would get there within
+                // ten seconds, and there is no reason to wait once we know.
+                // Every tick while the fan is not ours; once for a fan that
+                // is only slow, which the keep-alive then looks after. It is
+                // the same setpoint, so it is not marked unknown - that would
+                // put a "new" decision in the log every tick.
+                if news || !ours {
+                    self.rewrite = true;
+                }
             }
             Some(_) => {}
         }
@@ -941,9 +1016,8 @@ impl Runtime {
     /// while its owner is in another room.
     fn start_cleaning(&mut self, seconds: u64) -> u64 {
         let seconds = seconds.clamp(5, 120);
-        let previous = self.cleaning.map(|(_, before)| before).unwrap_or(self.mode);
-        self.cleaning = Some((Instant::now() + Duration::from_secs(seconds), previous));
-        info!("clearing dust for {seconds}s, then back to {previous}");
+        self.cleaning = Some(Instant::now() + Duration::from_secs(seconds));
+        info!("clearing dust for {seconds}s, then back to {}", self.mode);
         seconds
     }
 
@@ -959,6 +1033,13 @@ impl Runtime {
         lights: Option<&lighting::Lighting>,
         config_path: &std::path::Path,
     ) {
+        // A program's colours are not the user's choice for the keyboard.
+        // The clock restarts so that the lighting thread has put the real
+        // ones back well before they are next looked at.
+        if self.wanted_zones().is_some() {
+            self.zones_checked = Instant::now();
+            return;
+        }
         if !self.cfg.lighting.restore_on_start
             || self.cfg.lighting.effect != omen_core::anim::Effect::None
             || self.zones_checked.elapsed() < ZONE_REMEMBER_EVERY
@@ -1021,6 +1102,12 @@ impl Runtime {
         if Some(on_ac) == self.rule_on_ac {
             return;
         }
+        // A more specific rule is in force. The change is not taken as dealt
+        // with, so this one gets its turn when that ends: a game unplugged
+        // half way must not leave the machine in the mains profile.
+        if self.active_rule().is_some() {
+            return;
+        }
         let first = self.rule_on_ac.is_none();
         self.rule_on_ac = Some(on_ac);
         if ac && !on_ac {
@@ -1041,11 +1128,6 @@ impl Runtime {
         if first && self.cfg.automation.startup_profile.is_some() {
             return;
         }
-        if let Some(what) = self.active_rule() {
-            debug!("power source changed, but {what} is in force");
-            return;
-        }
-
         info!(
             "{} -> {}",
             if on_ac { "on mains" } else { "on battery" },
@@ -1054,8 +1136,15 @@ impl Runtime {
 
         if let Some(want) = &rule.profile {
             match PlatformProfile::discover() {
+                _ if self.read_only => info!("would select the {want} profile (only observing)"),
                 Some(pp) if pp.choices().contains(want) => match pp.set(want) {
-                    Ok(()) => self.power_hold = Some((want.clone(), Instant::now())),
+                    Ok(()) => {
+                        self.power_hold = Some((want.clone(), Instant::now()));
+                        // Ours: watch_profile would otherwise see a change,
+                        // drop the hold just set, and on a hot machine take
+                        // it for the firmware's and undo it.
+                        self.last_profile = Some(want.clone());
+                    }
                     Err(e) => self.problem(format!("could not set the {want} profile: {e}")),
                 },
                 Some(pp) => warn!("{want:?} is not one of {}", pp.choices().join(" ")),
@@ -1065,21 +1154,15 @@ impl Runtime {
         if let Some(mode) = rule.fan {
             if mode != self.mode {
                 self.mode = mode;
-                self.governor.reset();
+                self.reset_curves();
                 self.applied = Applied::Unknown;
             }
         }
-        // A power rule with no curve of its own puts the configured one back,
-        // unless an application profile is holding one - that one is more
-        // specific and stays.
-        if self.active_rule().is_none() {
-            match (&rule.curve, &self.curve_preset) {
-                (Some(name), current) if Some(name) != current.as_ref() => {
-                    self.use_curve(Some(name))
-                }
-                (None, Some(_)) => self.use_curve(None),
-                _ => {}
-            }
+        // A power rule with no curve of its own puts the configured one back.
+        match (&rule.curve, &self.curve_preset) {
+            (Some(name), current) if Some(name) != current.as_ref() => self.use_curve(Some(name)),
+            (None, Some(_)) => self.use_curve(None),
+            _ => {}
         }
     }
 
@@ -1120,9 +1203,6 @@ impl Runtime {
             .then(|| self.on_ac.unwrap_or(true))
     }
 
-    /// Looks for a configured application, and applies or restores its
-    /// profile. The watcher asks for a fan mode; the loop is still the only
-    /// thing that sets one.
     /// Selects the configured starting profile, once, at startup.
     ///
     /// Only at startup: doing it on every reload would fight the user every
@@ -1228,12 +1308,20 @@ impl Runtime {
             battery: omen_core::power::battery_percent(),
             discharging: omen_core::power::battery_discharging(),
             surface: self.thermal.surface(),
+            cpu: self.thermal.hottest_with("cpu/"),
             read_only: self.read_only,
             hold_unleashed: self.rule_holds(omen_core::limits::UNLEASHED)
                 && !shared::profile_asked_pending(),
         });
         for what in outcome.problems {
             self.problem(what);
+        }
+        // Asked every tick because hp-wmi can be loaded again under us; it is
+        // one read when nothing has changed.
+        if !self.read_only && omen_core::limits::has_unleashed() {
+            if let Err(e) = omen_core::limits::set_fn_p_unleashed(true) {
+                self.problem(format!("could not let Fn+P reach Unleashed: {e}"));
+            }
         }
         if outcome.reapply_boost {
             // The palm-rest limit put back what the GPU had before it, which
@@ -1309,6 +1397,7 @@ impl Runtime {
         let Ok(now) = pp.get() else { return };
 
         let Some(before) = self.last_profile.clone() else {
+            shared::forget_profile_asked();
             self.last_profile = Some(now);
             return;
         };
@@ -1348,7 +1437,9 @@ impl Runtime {
             .hot_since
             .is_some_and(|when| when.elapsed() < BLAME_WINDOW);
 
-        if recently_hot && !self.read_only {
+        // Asked for through us is not the firmware, however hot it is - and
+        // somebody choosing a quieter profile on a hot machine least of all.
+        if recently_hot && !asked && !self.read_only {
             self.profile_resets += 1;
             warn!(
                 "the firmware reset the platform profile {before} -> {now} while the machine \
@@ -1402,18 +1493,29 @@ impl Runtime {
         }
     }
 
+    /// Looks for a configured application, and applies or restores its
+    /// profile. The watcher asks for a fan mode; the loop is still the only
+    /// thing that sets one.
     fn scan_apps(&mut self) {
-        if !self.cfg.apps.is_empty() && self.apps_scanned.elapsed() >= self.cfg.app_scan_interval()
+        // Also with none configured, while one is in force: deleting the last
+        // profile has to end it.
+        if (!self.cfg.apps.is_empty() || self.apps.active().is_some())
+            && self.apps_scanned.elapsed() >= self.cfg.app_scan_interval()
         {
             self.apps_scanned = Instant::now();
-            let before = self.apps.active().is_some();
-            let actions = self.apps.poll(&self.cfg.apps, self.mode);
-            // An application profile that arrives while GameMode's rule holds
-            // replaces it (scan_gamemode releases it next), and when the game
-            // ends it should go back to what was there before either rule.
-            if !before && self.apps.active().is_some() && self.game.active().is_some() {
-                self.apps.inherit_previous(&self.game);
+            let matched = appwatch::AppWatch::scan(&self.cfg.apps);
+            if matched.is_some() {
+                // The less specific rules go first - see Takeover::poll - so
+                // that what this one remembers as "before" is the real before.
+                let actions = self
+                    .game
+                    .poll(None, self.mode, self.curve_preset.as_deref());
+                self.take_actions(actions);
+                self.release_triggers();
             }
+            let actions = self
+                .apps
+                .poll(matched, self.mode, self.curve_preset.as_deref());
             self.take_actions(actions);
         }
         self.scan_gamemode();
@@ -1438,7 +1540,19 @@ impl Runtime {
                     },
                 )
             });
-        let actions = self.game.poll(holding, self.mode);
+        if holding.is_some() {
+            self.release_triggers();
+        }
+        let actions = self
+            .game
+            .poll(holding, self.mode, self.curve_preset.as_deref());
+        self.take_actions(actions);
+    }
+
+    fn release_triggers(&mut self) {
+        let actions = self
+            .triggers
+            .release(self.mode, self.curve_preset.as_deref());
         self.take_actions(actions);
     }
 
@@ -1497,25 +1611,47 @@ impl Runtime {
 
     /// The refresh rate the rules in force ask for, the same precedence as
     /// everything else - and the power source's rule when none does.
+    ///
+    /// Low-power's own rate comes after a rule that names a rate for the
+    /// program running, and before the power source's.
     fn wanted_refresh(&self) -> Option<u32> {
+        let eco = self.cfg.automation.eco_refresh_hz.filter(|_| {
+            PlatformProfile::discover()
+                .and_then(|p| p.get().ok())
+                .is_some_and(|p| p == "low-power")
+        });
         if let Some(name) = self.apps.active() {
             return self
                 .cfg
                 .apps
                 .iter()
                 .find(|a| a.process == name)
-                .and_then(|a| a.refresh_hz);
+                .and_then(|a| a.refresh_hz)
+                .or(eco);
         }
         if self.game.active().is_some() {
             if let Some(hz) = self.cfg.automation.gamemode.refresh_hz {
                 return Some(hz);
             }
         }
+        if eco.is_some() {
+            return eco;
+        }
         match self.on_ac {
             Some(true) => self.cfg.automation.on_ac.refresh_hz,
             Some(false) => self.cfg.automation.on_battery.refresh_hz,
             None => None,
         }
+    }
+
+    /// The keyboard colours the program running asks for.
+    fn wanted_zones(&self) -> Option<[omen_core::leds::Rgb; omen_core::leds::ZONE_COUNT]> {
+        let name = self.apps.active()?;
+        self.cfg
+            .apps
+            .iter()
+            .find(|a| a.process == name)?
+            .zone_colours()
     }
 
     /// Evaluates the state triggers.
@@ -1529,21 +1665,31 @@ impl Runtime {
     /// one applied underneath would mean its settings quietly outlive it.
     fn scan_triggers(&mut self, temp_c: Option<f32>) {
         let reading = self.triggers.sample(temp_c, &self.cfg.triggers);
-        let actions = if self.apps.active().is_some() || self.game.active().is_some() {
-            self.triggers.release(self.mode)
-        } else {
-            self.triggers.poll(&self.cfg.triggers, &reading, self.mode)
-        };
+        if self.apps.active().is_some() || self.game.active().is_some() {
+            self.release_triggers();
+            return;
+        }
+        let actions = self.triggers.poll(
+            &self.cfg.triggers,
+            &reading,
+            self.mode,
+            self.curve_preset.as_deref(),
+        );
         self.take_actions(actions);
     }
 
     /// Applies what a rule asked for. The mode is not written here - setting
     /// `self.mode` is enough, and the loop does the writing.
     fn take_actions(&mut self, actions: takeover::Actions) {
+        if actions.wrote_profile {
+            // Ours, not the firmware's: watch_profile must not put it back.
+            self.last_profile = None;
+            self.power_hold = None;
+        }
         if let Some(mode) = actions.mode {
             if mode != self.mode {
                 self.mode = mode;
-                self.governor.reset();
+                self.reset_curves();
                 self.applied = Applied::Unknown;
             }
         }
@@ -1606,8 +1752,9 @@ impl Runtime {
     fn handle_requests(&mut self, shared: &Shared, config_path: &std::path::Path) {
         if shared.take_reload() {
             match Config::load(config_path) {
-                Ok(cfg) => match cfg.curve() {
-                    Ok(curve) => {
+                Ok(cfg) => match cfg.curve().and_then(|c| Ok((c, source_governors(&cfg)?))) {
+                    Ok((curve, sources)) => {
+                        self.source_governors = sources;
                         self.governor = Governor::new(
                             curve,
                             cfg.fan.hysteresis_c,
@@ -1617,12 +1764,46 @@ impl Runtime {
                         if cfg.lighting != self.cfg.lighting {
                             self.lighting_changed = true;
                         }
+                        let fan = |c: &Config| {
+                            (
+                                c.fan.algorithm,
+                                c.fan.interpolation,
+                                c.fan.curve.clone(),
+                                c.fan.gpu_curve.clone(),
+                                c.fan.surface_curve.clone(),
+                            )
+                        };
+                        let redrawn = fan(&cfg) != fan(&self.cfg);
+                        let range = |c: &Config| (c.fan.min_rpm, c.fan.max_rpm);
+                        let new_range = range(&cfg) != range(&self.cfg);
+                        if cfg.fan.enabled != self.cfg.fan.enabled {
+                            warn!(
+                                "fan.enabled is now {} - that takes a restart of omend",
+                                cfg.fan.enabled
+                            );
+                        }
                         self.cfg = cfg;
+                        if new_range && self.fan.is_some() {
+                            match Fan::discover(self.cfg.fan.min_rpm, self.cfg.fan.max_rpm) {
+                                Ok(fan) => self.fan = Some(fan),
+                                Err(e) => warn!("the new RPM range is not in use yet: {e}"),
+                            }
+                        }
                         self.applied = Applied::Unknown;
                         self.boost_for = None;
                         self.power.invalidate();
                         self.hub = None;
                         info!("configuration re-read");
+                        // A rule's curve holds across a re-read. It is not
+                        // in the file, and a resume is a re-read: without
+                        // this a game loses its curve to a closed lid. A
+                        // curve that was just edited is the newer decision,
+                        // though, and drives at once.
+                        if redrawn {
+                            self.curve_preset = None;
+                        } else if let Some(name) = self.curve_preset.clone() {
+                            self.use_curve(Some(&name));
+                        }
                         self.log_curve();
                     }
                     Err(e) => error!("the new curve is invalid, keeping the old one: {e}"),
@@ -1654,7 +1835,7 @@ impl Runtime {
                 info!("mode: {} -> {mode}", self.mode);
                 self.mode = mode;
                 // Decide from scratch in the new mode.
-                self.governor.reset();
+                self.reset_curves();
                 self.applied = Applied::Unknown;
             }
         }
@@ -1732,7 +1913,7 @@ impl Runtime {
                 if self.mode == ControlMode::Auto {
                     warn!("auto mode is not cooling this machine - switching to the curve");
                     self.mode = ControlMode::Curve;
-                    self.governor.reset();
+                    self.reset_curves();
                 }
                 return false;
             }
@@ -1751,7 +1932,7 @@ impl Runtime {
             recover_below,
             hold_until: Instant::now() + hold,
         });
-        self.governor.reset();
+        self.reset_curves();
         self.applied = Applied::Unknown;
         self.apply(Applied::Max, "emergency");
     }
@@ -1762,15 +1943,17 @@ impl Runtime {
         // safety overrides, and a cleaning run must not be able to mask one -
         // if the machine overheats during it, the emergency still takes over
         // and this ends when its timer does.
-        if let Some((until, previous)) = self.cleaning {
+        //
+        // self.mode is not touched by any of it, so a rule or an emergency
+        // that changes it meanwhile is what the run ends in.
+        if let Some(until) = self.cleaning {
             if Instant::now() < until {
                 self.apply(Applied::Max, "clearing dust");
                 return;
             }
-            info!("dust clearing finished, back to {previous}");
+            info!("dust clearing finished, back to {}", self.mode);
             self.cleaning = None;
-            self.mode = previous;
-            self.governor.reset();
+            self.reset_curves();
             self.applied = Applied::Unknown;
         }
 
@@ -1779,19 +1962,67 @@ impl Runtime {
                 self.drive_hub();
             }
             ControlMode::Curve => {
-                let Some(target) = self.governor.decide(temp, Instant::now()) else {
-                    debug!("{label} {temp:.1}C - no change");
-                    return;
-                };
+                // Applied on every pass, changed or not: apply() writes only
+                // what is new, what the hardware dropped, and the periodic
+                // re-assertion - and it can do neither of the last two if a
+                // steady temperature never reaches it.
+                let (target, why) = self.curve_target(label, temp);
                 match target {
-                    None => self.apply(Applied::Idle, &format!("{label} {temp:.1}C")),
-                    Some(rpm) => self.apply(Applied::Rpm(rpm), &format!("{label} {temp:.1}C")),
+                    None => self.apply(Applied::Idle, &why),
+                    Some(rpm) => self.apply(Applied::Rpm(rpm), &why),
                 }
             }
             ControlMode::Manual { rpm } => self.apply(Applied::Rpm(rpm), "manual"),
             ControlMode::Auto => self.apply(Applied::Auto, "manual"),
             ControlMode::Max => self.apply(Applied::Max, "manual"),
         }
+    }
+
+    /// The setpoint the curves ask for, and the reading behind it.
+    ///
+    /// The main curve on the hottest sensor, as always - unless the GPU has a
+    /// curve of its own, when it follows the CPU. Whichever asks for most
+    /// wins. A source that cannot be read (a sleeping GPU, most often) has no
+    /// say, and the main curve goes back to the hottest reading there is.
+    /// A rule's named curve replaces all of them.
+    fn curve_target(&mut self, label: &str, temp: f32) -> (omen_core::curve::Target, String) {
+        let now = Instant::now();
+        let mut main = (label.to_owned(), temp);
+        let mut asked = Vec::new();
+        if self.curve_preset.is_none() {
+            for (source, governor) in &mut self.source_governors {
+                let reading = match source {
+                    Source::Gpu => self
+                        .thermal
+                        .hottest_with("dgpu/")
+                        .or_else(|| self.thermal.hottest_with("gpu/")),
+                    Source::Surface => self.thermal.surface(),
+                };
+                let Some(c) = reading else {
+                    governor.reset();
+                    continue;
+                };
+                if *source == Source::Gpu {
+                    if let Some(cpu) = self.thermal.hottest_with("cpu/") {
+                        main = ("cpu".to_owned(), cpu);
+                    }
+                }
+                governor.decide(c, now);
+                let target = governor.current().flatten();
+                asked.push((target, format!("{} {c:.1}C", source.as_str())));
+            }
+        }
+        self.governor.decide(main.1, now);
+        let mut best = (
+            self.governor.current().flatten(),
+            format!("{} {:.1}C", main.0, main.1),
+        );
+        for other in asked {
+            if other.0.unwrap_or(0) > best.0.unwrap_or(0) {
+                best = other;
+            }
+        }
+        best
     }
 
     /// What decides the setpoint now: the configured algorithm, unless a rule
@@ -1838,9 +2069,14 @@ impl Runtime {
     fn apply(&mut self, want: Applied, why: &str) {
         // Nothing to write to. Reached only through the emergency paths,
         // which can be entered before the fan is known to be absent.
-        if self.fan.is_none() {
-            return;
-        }
+        let Some(fan) = &self.fan else { return };
+        // Held to the range here as well as in the write, so that what is
+        // compared below is what is in force. A setpoint outside it would
+        // otherwise look new - and be written and logged - on every tick.
+        let want = match want {
+            Applied::Rpm(rpm) => Applied::Rpm(rpm.clamp(fan.min_rpm(), fan.max_rpm())),
+            other => other,
+        };
         // Re-assert a setpoint we already hold, from time to time.
         //
         // We are not the only thing that can change it: the EC has a watchdog
@@ -1855,12 +2091,15 @@ impl Runtime {
             self.record(want, why);
         }
         if repeat {
-            let refresh = matches!(want, Applied::Rpm(_) | Applied::Idle)
-                && self.applied_at.elapsed() >= SETPOINT_KEEPALIVE;
+            // Full power too: it is what an emergency relies on. There it is
+            // one read, and a write only if the mode is no longer that.
+            let refresh = matches!(want, Applied::Rpm(_) | Applied::Idle | Applied::Max)
+                && (self.rewrite || self.applied_at.elapsed() >= SETPOINT_KEEPALIVE);
             if !refresh {
                 return;
             }
         }
+        self.rewrite = false;
         self.applied_at = Instant::now();
         match want {
             Applied::Rpm(rpm) => {
@@ -1903,10 +2142,11 @@ impl Runtime {
                     info!("{why} -> fans off (setpoint 0, still ours)");
                 }
                 if !self.read_only {
-                    if self.with_fan(|fan| fan.set_idle()).is_err() {
-                        self.rediscover_fan();
+                    let mut result = self.with_fan(|fan| fan.set_idle());
+                    if result.is_err() && self.rediscover_fan() {
+                        result = self.with_fan(|fan| fan.set_idle());
                     }
-                    if let Err(e) = self.with_fan(|fan| fan.set_idle()) {
+                    if let Err(e) = result {
                         // Same reasoning as a failed setpoint write: we no
                         // longer know what the fan is doing, and the EC will
                         // not pick it up for us.
@@ -1928,10 +2168,16 @@ impl Runtime {
                 self.applied = want;
             }
             Applied::Max => {
-                warn!("{why} -> FANS AT FULL POWER");
+                if !repeat {
+                    warn!("{why} -> FANS AT FULL POWER");
+                }
                 if !self.read_only {
-                    if let Err(e) = self.with_fan(|fan| fan.set_mode(omen_core::fan::PwmMode::Max))
-                    {
+                    let max = |fan: &Fan| fan.set_mode(omen_core::fan::PwmMode::Max);
+                    let mut result = self.with_fan(max);
+                    if result.is_err() && self.rediscover_fan() {
+                        result = self.with_fan(max);
+                    }
+                    if let Err(e) = result {
                         self.problem(format!("could not switch the fans to full power: {e}"));
                         return;
                     }
@@ -2003,10 +2249,12 @@ impl Runtime {
                 points: self.governor.curve().points().to_vec(),
                 interpolation: self.governor.curve().interpolation(),
             }),
+            gpu_curve: self.cfg.fan.gpu_curve.clone(),
+            surface_curve: self.cfg.fan.surface_curve.clone(),
             caps: self.caps.clone(),
             version: Some(omen_core::about::VERSION.to_owned()),
             config_path: self.config_path.to_str().map(str::to_owned),
-            cleaning_secs_left: self.cleaning.as_ref().map(|(until, _)| {
+            cleaning_secs_left: self.cleaning.as_ref().map(|until| {
                 until
                     .saturating_duration_since(Instant::now())
                     .as_secs()
@@ -2046,6 +2294,7 @@ impl Runtime {
             problems: self.problems.iter().cloned().collect(),
             power: Some(omen_core::ipc::PowerState {
                 config: self.cfg.power,
+                ranges: Some(omen_core::limits::board().ranges()),
                 unleashed_supported: omen_core::limits::has_unleashed(),
                 pl1_w: omen_core::limits::pl1(),
                 tpp_w: self.power.tpp_now(),
@@ -2066,6 +2315,7 @@ impl Runtime {
             game_performance: self.cfg.automation.game_performance,
             weak_adapter_is_battery: self.cfg.automation.weak_adapter_is_battery,
             adapter_weak: self.adapter_weak,
+            eco_refresh_hz: self.cfg.automation.eco_refresh_hz,
             refresh_hz: self.wanted_refresh(),
             auto_hands_over: omen_core::fan::auto_hands_over(),
             uptime_secs: self.started.elapsed().as_secs(),

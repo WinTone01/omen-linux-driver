@@ -82,7 +82,7 @@ All call sites, with what they are and what this project does about each.
 | GM 0x31 | `SetIdleCommandOnOff`, from the power options module | - |
 | GM 0x32 | `DtSetFanLevel` | desktops only |
 | GM 0x33 / 0x34 | "easter egg" mode | - |
-| GM 0x35 / 0x36 / 0x37 | OC capability / load line, IccMax, Curve Optimizer, two-byte PL4 | none of it offered on this board (`IsSystemSupportedPBO` false, design data byte 9 = 0) |
+| GM 0x35 / 0x36 / 0x37 | OC capability / load line, IccMax, Curve Optimizer, two-byte PL4 | not offered through the firmware on this board (design data byte 9 = 0); the AMD tab goes through AMD's own SDK, see the fifth pass |
 | LM 0x01-0x05 | lighting caps, colour, brightness | omen-kbd-rgb - **same bytes** (offset 25, 228 on / 100 off) |
 | LM 0x06 / 0x07 | firmware LED animation | empty stubs in this DSDT; software effects are right |
 | BIOS R 0x0F | smart adapter status (`GSAS`) | - see gaps |
@@ -109,7 +109,7 @@ E6 00 2D 01 0B 00 01 07 2D 00 00 00 ...
 | 8 | `0x2D` = 45 | **default concurrent TDP** - the 45 W TPP base |
 | 9 | 0 | load line levels / default |
 | 10 | 0 | IR sensor is the IR sensor (not the board), no PCH, no VR sensor |
-| 11 | 0 | no Fn+P / Fn+F1 hotkeys |
+| 11 | 0 | no Fn+P / Fn+F1 hotkeys by this byte - but the Hub has Fn+P here all the same, see the fourth pass |
 
 The Hub logged the same bytes, `IsEnableTgpPpab(), power = 230` and
 `DefaultConcurrentTdpNoCache = 45`. The TPP base omend uses (`TPP_MIN_W =
@@ -134,8 +134,8 @@ Checked byte for byte, and left alone:
   that is what it sends. So does omen-kbd-rgb.
 * **The fan algorithm** (`SwFanControl`): three tables of nine steps with
   separate up and down edges, the CPU smoothed with the per-mode weights, the
-  palm-rest table looked up without hysteresis, one step per five-second
-  cycle, the largest of the three. omend's `hubfan.rs` matches it, including
+  palm-rest table looked up without hysteresis, one step per cycle
+  (ten seconds, not five - see the fourth pass), the largest of the three. omend's `hubfan.rs` matches it, including
   the placement of the first step and the inclusive edges.
 * **Lighting**: colours at offset 25 in the 128-byte block, brightness 228
   for on with the firmware's level, 100 for off.
@@ -197,7 +197,7 @@ branch around it) that `SurfaceGuard` had differently:
 * **The floor** is the balanced entry of `NbPL1LowerBound` - 30 W on this
   platform - or the configured PL1 if lower, not the slider's 25 W.
 * **At the release point** the Hub stops handling the surface, and on its
-  next one-second pass the Unleashed branch writes the configured PL1 back,
+  next pass the Unleashed branch writes the configured PL1 back,
   all at once. `SurfaceGuard` gave it back 5 W per 30-second cycle.
 
 **Fixed** in omen-core: `SURFACE_PL1_FLOOR_W = 30`, and the configured PL1
@@ -223,7 +223,7 @@ Done after the first commit, with the machine on 7.3:
 * **The battery drain** (`ProcessBatteryDrain`): on mains, a battery that
   discharges below `BatteryDrainThreshold` - 100 minus the minimum-battery
   setting in performance (90 %) and Unleashed (60 %), the platform's 0.9
-  elsewhere - takes PL1 down a watt a second to `BatteryLowerBound` (35 W),
+  elsewhere - takes PL1 down a watt a pass to `BatteryLowerBound` (35 W),
   holds it in the 3 % above, and gives it back once the battery stops
   draining. The Hub also requires a GPU load over 30 %; the discharge on
   mains is taken as enough here. omen-core's `DrainGuard`.
@@ -275,6 +275,134 @@ And in the hp-wmi this project builds (fix-auto.sh, revision 2, reported as
   `automation.weak_adapter_is_battery` (off, as in the Hub): the battery
   rule applies on an adapter the firmware counts as too weak.
 
+## The fourth pass: Hub 1101.2611.2.0
+
+Done in December 2026 on the Hub version installed then, with its logs. 8D24's
+platform file is unchanged and no new firmware command concerns this board, but
+reading the loop again showed four things omend had wrong. All are fixed in
+omen-core and omend, and checked by unit tests only - not on hardware.
+
+* **A pass is two seconds, not one.** The platform file says
+  `IntervalAlgoShort` 1000 and `AlgoSpeedX` 0.5; the Hub divides the first by
+  the second and multiplies its counters by it. It logs the result at every
+  start: `IntervalAlgoShort=2000, RecorderLong=15, RecorderShort=2,
+  IrCycle=15`. So the CPU average takes its weight every two seconds, a fan
+  step comes every ten (the log has no two fan writes closer than that), and
+  the battery drain costs a watt every two seconds. The palm-rest cycle, 15
+  passes, was right at 30 s. omend ran the first three twice as fast.
+* **PL1 comes back slowly outside Unleashed.** The increase is only written on
+  every fifteenth pass: 5 W per 30 s, 10 with the CPU under 85 °C, 1 over 90.
+  omend gave it back at once after the palm rest and at 5 W a second after a
+  drain. Unleashed does get it back at once, and has no 3 % buffer.
+* **PL1 is written every 30 s even when it has not moved.** omend wrote it on
+  changes only, so a PL1 changed by something else stayed.
+* **8E35 has its own platform file.** `PerformancePlatformList.json` sends
+  8D24 to the Strix Point file and 8E35 to the Dragon Range one
+  (`Khalilah_DRG_N22X4X6`), with other PL1 and surface ranges, palm-rest
+  thresholds, PL1 floors and fan tables. omend applied 8D24's to both; now
+  `limits::Board` holds one set each. That file has a `TppMinValue` of 55, but
+  8E35's design data says 45 and the Hub takes the smaller, so the shared limit
+  runs from 45 to 72 W there.
+
+Looked at, and nothing to do:
+
+* **The CPU-temperature throttle** (`temperatureThrottlingBalance`: 103 °C on
+  8D24, 95 on 8E35) lowers PL1 only while more than `UsageGaming` = 20 of the
+  last `RecorderLong` readings were hot. With `AlgoSpeedX` that list holds
+  15, so once it is full the branch cannot be reached; only PL1's rise pauses.
+* **Fn+P.** The Hub logs `IsHotkeySupportFnP = True` (a platform list overrides
+  byte 11) and opens a mode picker on WMI event 0x1B. Upstream hp-wmi handles
+  that event itself with `platform_profile_cycle()`, which goes round the
+  kernel's profiles and so never reaches Unleashed; the OMEN key's cycle does.
+  Read from the source, not tried. Changed since, on 8D24: see the sixth pass.
+
+Differences left as they are:
+
+* **Eco on battery**: the Hub leaves Dynamic Boost on there and turns it off on
+  mains only. omend turns it off on both, the more frugal choice.
+* **Eco's frame rate cap**: the Hub sets the NVIDIA driver's maximum frame rate
+  to 60 (or the user's own, if lower) and restores it afterwards. omend has no
+  equivalent.
+
+## Fifth pass: custom curves, Eco, and two things this got wrong
+
+Corrected:
+
+* **AMD CPU tuning (PBO, Curve Optimizer).** These notes read
+  `IsSystemSupportedPBO = False` as "not offered". The property is false for
+  every notebook whose processor *is* on HP's list for the board, and 8D24's
+  list has the Ryzen AI 9 365. The tuning tab has its own check
+  (`CPUAMDMainControlViewModel.InitializeSubViewData`), which that list
+  passes, and the tab's code logs events on this machine. The tab itself was
+  not looked at, and one query to AMD's service is logged as failed.
+* **NVIDIA clock offsets** were not mentioned at all. The Hub shows the GPU tab
+  wherever there is an NVIDIA GPU: core +0 to +200 MHz, memory +0 to +400 MHz,
+  through NVAPI, reset to zero in Eco. Only the *automatic* overclock is
+  unsupported here. Not implemented: NVML has clock offsets on Linux, but
+  nothing has been tried on this machine.
+
+The custom fan curve, from the platform files and
+`PerformanceControlV2ViewModel` (hundreds of RPM):
+
+| 8D24 | first five points | last four | lower bound |
+|---|---|---|---|
+| CPU, 50-90 °C | 18 18 18 18 24 | 24 24 24 33 | 18, and 29 from 75 °C |
+| GPU, 50-90 °C | 18 18 18 18 24 | 24 33 33 33 | 18, and 29 from 75 °C |
+| palm rest, 30-70 °C | 18 18 18 18 24 | 30 33 33 33 | 18, and 29 from 50 °C |
+
+8E35 has the same shape with 19 at the bottom and the same 29. The bound is
+applied by the editor, to a point somebody drags. The table as shipped is under
+it (24 at 75-85 °C on the CPU) and runs that way until it is edited.
+
+Done about it:
+
+* A curve somebody draws is raised to those bounds when it is saved; the
+  built-in ones are left as they are. A curve written into the file by hand is
+  not touched.
+* `gpu_curve` and `surface_curve`: a curve each for the GPU and the palm rest,
+  off by default. The fans stop below 50 °C, where the Hub holds 1800 RPM.
+  There is no smoothing of the readings, as the Hub has; the hysteresis and the
+  dwell time are the main curve's.
+* `eco_refresh_hz`: the panel's rate in low-power. The Hub always sets 60 Hz in
+  Eco; here it is off until asked for.
+* Keyboard colours on an application profile, which the Hub keeps per profile.
+
+Two faults of our own turned up on the way. With a steady temperature the curve
+never reached the ten-second re-assertion of the setpoint, nor the rewrite after
+a setpoint that did not stick. And a re-read of the configuration, which a
+resume is, dropped the curve a running game had asked for.
+
+The modules left over from the first pass were read afterwards.
+`RefreshRateBg` raises an external OMEN monitor to its top rate for a game,
+`PowerOptionBg` is for desktops, `FanControlBg` for models with their own fan
+module, `HidMailroom` for USB accessories, `EasterEggBg` sets a wallpaper, and
+`OmenKey` opens the Hub. The Accelerator and LightStudio modules are pages with
+no hardware behind them. None of it is something this laptop has and Linux
+lacks.
+
+## Sixth pass: the small things that were left
+
+None of this has been tried on the machine yet.
+
+* **Fn+P reaches Unleashed** on 8D24. The DSDT's `_Q65` sends event 0x1B with
+  7. fix-auto.sh (revision 3) has hp-wmi write HPCM 0x04 when that comes in
+  performance, while its `fn_p_unleashed` attribute is 1; omend sets it while
+  it runs, because the palm-rest limit is omend's.
+* **Fn+F4 is seen within 250 ms** instead of 2 s: LBRT is read from the mapped
+  EC RAM (rgb-protocol.md §5).
+* **Key assignment and macros** (`KeyboardRemapBg`): the Hub gives a key
+  another key, a shortcut, a sequence with waits, or nothing, through a keyboard
+  hook in the session. `omenctl keys map` does the same through the kernel's
+  keymap and a virtual keyboard, without grabbing the real one. No page in the
+  window, and no recording of a macro by typing it.
+* **The window has the GPU and palm-rest curves**, the low-power refresh rate,
+  the weak-adapter switch and performance-for-a-game, which only omenctl had.
+* **The network trigger works without NetworkManager**, through `iw`.
+
+Left out on purpose, as changes that can hurt a machine or its stability: GPU
+overclocking, the CPU's Curve Optimizer and PBO. The 60 FPS cap in Eco is left
+out too.
+
 ## Not taken, and why
 
 1. **GM 0x10's BIOS protection byte** (over-current, over-temperature). On
@@ -294,7 +422,6 @@ And in the hp-wmi this project builds (fix-auto.sh, revision 2, reported as
 * **Firmware lighting animation**: LM 0x06/0x07 are stubs.
 * **Extreme mode**: supported but locked (design data byte 4 bit 2 clear);
   how it unlocks is still not known.
-* **PBO / Curve Optimizer / memory OC / load line**: the Hub does not offer
-  them here.
+* **CPU memory OC / load line**: the Hub does not offer them here.
 * **Desktop-only paths** (`DtSetFanLevel`, `IsDTBiosControl` handling,
   USB-C scenario): the code is there, gated on desktop SKUs.

@@ -26,8 +26,15 @@
 #   - HPCM 0x04, OMEN Gaming Hub's Unleashed (which omen-kbd-rgb offers), is
 #     read as performance - the mode it sits above. Stock hp-wmi reads it as
 #     an error, and at load that silently leaves the machine without a
-#     platform_profile until the module is loaded again.
-# hp_wmi.firmware_auto=0 turns all five off.
+#     platform_profile until the module is loaded again;
+#   - Fn+P goes on from performance to Unleashed, as it does under OMEN Gaming
+#     Hub, instead of back to low-power. hp-wmi answers that key itself with
+#     platform_profile_cycle(), which knows only the kernel's profiles. Only
+#     while hp-wmi's fn_p_unleashed attribute says 1, which omend sets while
+#     it runs: Unleashed's palm-rest limit is omend's, so without it the key
+#     does what upstream does. The key is also announced as MSC_SCAN 0x1b0007
+#     on the hotkey device, so omend knows a person changed the profile.
+# hp_wmi.firmware_auto=0 turns all six off.
 #
 # Works on every shape of hp-wmi.c the build meets (7.2 to 7.5): it anchors
 # on lines they all have, and refuses rather than guessing if one is missing.
@@ -73,12 +80,28 @@ PL_ACTUALISE=$'\tif (actual_profile == PLATFORM_PROFILE_PERFORMANCE'
 need "$PL_ACTUALISE"
 TP_PERF=$'\tif (tp == victus_s_thermal_params.performance ||'
 need "$TP_PERF"
+ATTRS_DEF='static struct attribute *hp_wmi_attrs[] = {'
+need "$ATTRS_DEF"
+ATTR_POSTCODE=$'\t&dev_attr_postcode.attr,'
+need "$ATTR_POSTCODE"
+FN_P=$'\t\tplatform_profile_cycle();'
+need "$FN_P"
+# Used by what is added above; each must be defined before the attributes.
+for name in 'static int omen_thermal_profile_get(void)' 'static int omen_thermal_profile_set(int mode)' \
+            'static DEFINE_MUTEX(active_platform_profile_lock);'; do
+  need "$name"
+  [ "$(grep -nF -- "$name" "$SRC" | cut -d: -f1)" -lt "$(grep -nF -- "$ATTRS_DEF" "$SRC" | cut -d: -f1)" ] || {
+    echo "ERROR: '$name' comes too late in hp-wmi.c - this kernel's hp-wmi is not one this was written for"
+    exit 2
+  }
+done
 
 TMP=$(mktemp)
 awk -v auto_def="$AUTO_DEF" -v set_query="$SET_QUERY" \
     -v reset_def="$RESET_DEF" -v max_reset_def="$MAX_RESET_DEF" \
     -v auto_cancel="$AUTO_CANCEL" -v clamp="$CLAMP" -v pl_actualise="$PL_ACTUALISE" \
-    -v tp_perf="$TP_PERF" '
+    -v tp_perf="$TP_PERF" -v attrs_def="$ATTRS_DEF" -v attr_postcode="$ATTR_POSTCODE" \
+    -v fn_p="$FN_P" '
 index($0, auto_def) == 1 {
   print
   print ""
@@ -96,7 +119,7 @@ index($0, auto_def) == 1 {
   print "\t\t \"8D24 fan semantics: automatic hands the fans to the EC, pwm 0 stops them (0 = upstream behaviour)\");"
   print ""
   print "/* Which set of these changes this is, so install.sh can tell an old build. */"
-  print "static int omen_fixes = 2;"
+  print "static int omen_fixes = 3;"
   print "module_param(omen_fixes, int, 0444);"
   print "MODULE_PARM_DESC(omen_fixes, \"Revision of the omen-linux-driver 8D24 changes\");"
   print ""
@@ -148,6 +171,68 @@ index($0, pl_actualise) == 1 {
   print
   next
 }
+$0 == attrs_def {
+  print "/* Whether Fn+P goes on to Unleashed. Set by omend while it runs. */"
+  print "static bool omen_fn_p_unleashed;"
+  print ""
+  print "static ssize_t fn_p_unleashed_show(struct device *dev,"
+  print "\t\t\t\t   struct device_attribute *attr, char *buf)"
+  print "{"
+  print "\treturn sysfs_emit(buf, \"%d\\n\", READ_ONCE(omen_fn_p_unleashed));"
+  print "}"
+  print ""
+  print "static ssize_t fn_p_unleashed_store(struct device *dev,"
+  print "\t\t\t\t    struct device_attribute *attr,"
+  print "\t\t\t\t    const char *buf, size_t count)"
+  print "{"
+  print "\tbool on;"
+  print "\tint ret;"
+  print ""
+  print "\tret = kstrtobool(buf, &on);"
+  print "\tif (ret)"
+  print "\t\treturn ret;"
+  print "\tif (on && !hp_wmi_auto_is_ff())"
+  print "\t\treturn -EOPNOTSUPP;"
+  print "\tWRITE_ONCE(omen_fn_p_unleashed, on);"
+  print "\treturn count;"
+  print "}"
+  print "static DEVICE_ATTR_RW(fn_p_unleashed);"
+  print ""
+  print "/*"
+  print " * 8D24, Fn+P: performance is followed by Unleashed (HPCM 0x04). True when"
+  print " * that is what this press did; otherwise the profiles go round as usual,"
+  print " * which from Unleashed is the step after performance."
+  print " */"
+  print "static bool hp_wmi_fn_p_to_unleashed(void)"
+  print "{"
+  print "\tif (!READ_ONCE(omen_fn_p_unleashed) || !hp_wmi_auto_is_ff())"
+  print "\t\treturn false;"
+  print ""
+  print "\tguard(mutex)(&active_platform_profile_lock);"
+  print "\tif (active_platform_profile != PLATFORM_PROFILE_PERFORMANCE ||"
+  print "\t    omen_thermal_profile_get() == 0x04)"
+  print "\t\treturn false;"
+  print "\treturn omen_thermal_profile_set(0x04) >= 0;"
+  print "}"
+  print ""
+  print
+  next
+}
+$0 == attr_postcode {
+  print
+  print "\t&dev_attr_fn_p_unleashed.attr,"
+  next
+}
+$0 == fn_p {
+  print "\t\tif (hp_wmi_auto_is_ff()) {"
+  print "\t\t\t/* Tells omend a person is changing the profile. */"
+  print "\t\t\tinput_event(hp_wmi_input_dev, EV_MSC, MSC_SCAN, 0x1b0007);"
+  print "\t\t\tinput_sync(hp_wmi_input_dev);"
+  print "\t\t}"
+  print "\t\tif (!hp_wmi_fn_p_to_unleashed())"
+  print "\t\t\tplatform_profile_cycle();"
+  next
+}
 $0 == clamp {
   print
   print "\t\t\t/* 8D24: 0 is a setpoint of its own - stopped, as the vendor idles. */"
@@ -172,8 +257,10 @@ for marker in 'HP_FAN_SPEED_FIRMWARE_AUTO;' 'hp_wmi_fan_speed_reset_stock(struct
               'ret = hp_wmi_fan_speed_reset_stock(priv);' 'if (hp_wmi_auto_is_ff())' \
               'if (!val && hp_wmi_auto_is_ff())' \
               'if (actual_profile == PLATFORM_PROFILE_PERFORMANCE && hp_wmi_auto_is_ff())' \
-              'if ((tp == 0x04 && hp_wmi_auto_is_ff()) ||'; do
+              'if ((tp == 0x04 && hp_wmi_auto_is_ff()) ||' \
+              'static DEVICE_ATTR_RW(fn_p_unleashed);' '&dev_attr_fn_p_unleashed.attr,' \
+              'if (!hp_wmi_fn_p_to_unleashed())'; do
   grep -qF -- "$marker" "$TMP" || { echo "ERROR: '$marker' did not land"; rm -f "$TMP"; exit 2; }
 done
 mv "$TMP" "$SRC"
-echo "8D24 semantics: automatic is 0xff and kept alive, pwm 0 stops the fans, no 0 W PL1 on a power change, Unleashed reads as performance (hp_wmi.firmware_auto)"
+echo "8D24 semantics: automatic is 0xff and kept alive, pwm 0 stops the fans, no 0 W PL1 on a power change, Unleashed reads as performance, Fn+P reaches it (hp_wmi.firmware_auto)"

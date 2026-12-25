@@ -192,6 +192,23 @@ impl Trigger {
         }
     }
 
+    /// Whether two entries watch the same thing, so that one replaces the
+    /// other. A second temperature or battery threshold does; a second
+    /// network or time window is a rule of its own.
+    pub fn same_subject(&self, other: &Trigger) -> bool {
+        if self.when != other.when {
+            return false;
+        }
+        match self.when {
+            Kind::TimeBetween => self.window() == other.window(),
+            Kind::WifiSsid => match (&self.ssid, &other.ssid) {
+                (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+                (a, b) => a == b,
+            },
+            _ => true,
+        }
+    }
+
     /// The window as minutes since midnight, when this is a time trigger and
     /// both ends parse.
     pub fn window(&self) -> Option<(u16, u16)> {
@@ -373,6 +390,19 @@ fn local_minutes() -> Option<u16> {
         .then(|| parse_hm(String::from_utf8_lossy(&out.stdout).trim()))?
 }
 
+/// `nmcli -t` writes a colon in a value as "\:" and a backslash as "\\".
+fn nmcli_unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The current wireless network, if there is one.
 ///
 /// Three ways of asking, in the order they are likely to work, because no
@@ -381,8 +411,10 @@ fn local_minutes() -> Option<u16> {
 /// wireless-tools answer that some machines still have and others do not.
 /// A machine with none of them simply has no SSID to match on.
 fn current_ssid() -> Option<String> {
-    // nmcli: the active connection on a wifi device.
+    // nmcli: the active connection on a wifi device. In the C locale, or
+    // the "yes" looked for below is a translated word.
     if let Ok(out) = std::process::Command::new("nmcli")
+        .env("LC_ALL", "C")
         .args(["-t", "-f", "active,ssid", "dev", "wifi"])
         .output()
     {
@@ -393,7 +425,7 @@ fn current_ssid() -> Option<String> {
                 .find_map(|l| l.strip_prefix("yes:").map(str::trim))
                 .filter(|s| !s.is_empty())
             {
-                return Some(ssid.to_owned());
+                return Some(nmcli_unescape(ssid));
             }
         }
     }
@@ -408,21 +440,51 @@ fn current_ssid() -> Option<String> {
         }
     }
 
-    // iw, which needs to be pointed at an interface.
-    let wireless = std::fs::read_dir("/sys/class/net")
+    // iw, which needs to be pointed at an interface. Every wireless one is
+    // asked: a second card, or the peer-to-peer device some drivers add, can
+    // come first and be connected to nothing.
+    std::fs::read_dir("/sys/class/net")
         .ok()?
         .flatten()
-        .find(|e| e.path().join("wireless").exists())?;
-    let name = wireless.file_name();
-    let out = std::process::Command::new("iw")
-        .args(["dev", name.to_str()?, "link"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+        .filter(|e| e.path().join("phy80211").exists() || e.path().join("wireless").exists())
+        .find_map(|e| {
+            let out = std::process::Command::new("iw")
+                .args(["dev", e.file_name().to_str()?, "link"])
+                .output()
+                .ok()?;
+            iw_ssid(&String::from_utf8_lossy(&out.stdout))
+        })
+}
+
+/// The network name in what `iw dev <x> link` prints.
+fn iw_ssid(text: &str) -> Option<String> {
     text.lines()
         .find_map(|l| l.trim().strip_prefix("SSID:"))
-        .map(|s| s.trim().to_owned())
+        .map(|s| iw_unescape(s.trim()))
         .filter(|s| !s.is_empty())
+}
+
+/// iw writes every byte that is not printable ASCII, a backslash, and a space
+/// at either end as `\xNN` - so any name with a letter outside ASCII.
+fn iw_unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i..].starts_with(b"\\x"))
+            .then(|| bytes.get(i + 2..i + 4))
+            .flatten()
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        if let Some(byte) = hex {
+            out.push(byte);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The two readings that cost a process, remembered for a while.
@@ -601,6 +663,39 @@ mod tests {
             to: None,
             ssid: None,
         }
+    }
+
+    #[test]
+    fn a_second_network_or_window_is_a_rule_of_its_own() {
+        let wifi = |name: &str| Trigger {
+            ssid: Some(name.into()),
+            ..trigger(Kind::WifiSsid, None)
+        };
+        let window = |from: &str, to: &str| Trigger {
+            from: Some(from.into()),
+            to: Some(to.into()),
+            ..trigger(Kind::TimeBetween, None)
+        };
+        assert!(wifi("Office").same_subject(&wifi("office ")));
+        assert!(!wifi("Office").same_subject(&wifi("Home")));
+        assert!(window("9:00", "17:00").same_subject(&window("09:00", "17:00")));
+        assert!(!window("09:00", "17:00").same_subject(&window("23:00", "07:00")));
+        assert!(trigger(Kind::Idle, Some(10.0)).same_subject(&trigger(Kind::Idle, Some(30.0))));
+    }
+
+    #[test]
+    fn a_network_name_is_read_back_unescaped() {
+        assert_eq!(nmcli_unescape(r"Cafe\: 2\\3"), r"Cafe: 2\3");
+        assert_eq!(nmcli_unescape("Office"), "Office");
+    }
+
+    #[test]
+    fn the_network_name_is_read_from_iw() {
+        let link =
+            "Connected to 00:11:22:33:44:55 (on wlan0)\n\tSSID: Ev \\xc4\\x9f\\x20\n\tfreq: 5180\n";
+        assert_eq!(iw_ssid(link).as_deref(), Some("Ev \u{11f} "));
+        assert_eq!(iw_ssid("Not connected.\n"), None);
+        assert_eq!(iw_unescape(r"a\x5cb\xzz\x"), r"a\b\xzz\x");
     }
 
     #[test]

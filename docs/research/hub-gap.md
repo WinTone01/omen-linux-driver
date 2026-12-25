@@ -44,7 +44,7 @@ and the capability probes that matter:
 | `IsBiosCoolModeSupported` | True | |
 | `IsExtremeModeSupport` / `IsExtremeModeUnlock` | True / False | present but locked |
 | `IsAutoDrrSupport` | False | no firmware dynamic refresh rate |
-| `IsSystemSupportedPBO` | False | the Hub does not offer PBO here |
+| `IsSystemSupportedPBO` | False | not what it says - see "Not taken" below |
 | `IsCtgpModeSupport`, `IsDynamicPowerLimitSupport`, `IsIccMaxSupport` | False | |
 | `IsWin11PowerModeSyncSupport` | True | |
 
@@ -109,7 +109,8 @@ nine steps: CPU, GPU and IR. Each step has a temperature to go *up* at and a
 lower one to come *down* at, so the tables carry their own hysteresis. The CPU
 reading is smoothed first (an exponential average, slow to rise and quick to
 fall); the GPU and IR readings are used as they are. Each source moves at most
-one step per 5 s cycle, and the fan target is the **largest** of the three.
+one step per 10 s (every fifth pass of a two-second loop - corrected in
+[hub-rea-review.md](hub-rea-review.md), the fourth pass), and the fan target is the **largest** of the three.
 
 The Default table keeps the fans stopped until the smoothed CPU reaches 68 °C
 or the GPU 54 °C. That is not the 50-90 °C table this project shipped as "OMEN
@@ -133,9 +134,11 @@ starting point, which only applies once someone turns custom curves on.
 
 Not taken, and why:
 
-* **PBO / Curve Optimizer.** `IsPBOSupported` is true but
-  `IsSystemSupportedPBO` is false and the Curve Optimizer query errors; HP
-  itself does not offer it on this board.
+* **PBO / Curve Optimizer.** This said HP does not offer it on this board,
+  because `IsSystemSupportedPBO` is logged false. That was a misreading, see
+  [hub-rea-review.md](hub-rea-review.md), the fifth pass. Not taken because a
+  wrong offset crashes the machine and nothing here has been tried.
+* **NVIDIA clock offsets.** The Hub offers them by hand; also in the fifth pass.
 * **Extreme mode.** Locked (`IsExtremeModeUnlock = False`); how it unlocks
   is not known.
 * **Network Booster** (Realtek "Fusion" driver), **System Optimizer**

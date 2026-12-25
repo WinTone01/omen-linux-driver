@@ -38,6 +38,31 @@ pub fn profile_asked_pending() -> bool {
     PROFILE_ASKED.load(Ordering::SeqCst)
 }
 
+/// For a request that turned out to change nothing: left standing, the flag
+/// would vouch for the next change, whoever made it.
+pub fn forget_profile_asked() {
+    PROFILE_ASKED.store(false, Ordering::SeqCst);
+}
+
+/// The daemon only observes (`fan.enabled = false`, or --dry-run). Set once,
+/// before the loop starts.
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+/// --dry-run: not even a request may write anything.
+static DRY_RUN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_read_only(read_only: bool, dry_run: bool) {
+    READ_ONLY.store(read_only, Ordering::SeqCst);
+    DRY_RUN.store(dry_run, Ordering::SeqCst);
+}
+
+pub fn read_only() -> bool {
+    READ_ONLY.load(Ordering::SeqCst)
+}
+
+pub fn dry_run() -> bool {
+    DRY_RUN.load(Ordering::SeqCst)
+}
+
 #[derive(Debug, Default)]
 pub struct Inner {
     /// The mode the client asked for. `None` -> nothing pending.

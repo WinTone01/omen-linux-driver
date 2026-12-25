@@ -34,6 +34,13 @@ const EV_KEY: u16 = 0x01;
 /// a cheap thing to also listen for.
 const KEY_PROG1: u16 = 148;
 const KEY_PROG2: u16 = 149;
+/// EV_MSC / MSC_SCAN: the raw event behind a key.
+const EV_MSC: u16 = 0x04;
+const MSC_SCAN: u16 = 0x04;
+/// What the hp-wmi this project builds announces before it acts on Fn+P: WMI
+/// event 0x1B with its data, 7 (fix-auto.sh). It changes the profile itself;
+/// this is how a person's press is told from another program's write.
+const SCAN_FN_P: i32 = 0x1b_0007;
 /// Key down. Repeats (value 2) are ignored: holding the key must not cycle
 /// through every profile.
 const PRESS: i32 = 1;
@@ -82,6 +89,10 @@ pub fn spawn(action: Arc<Mutex<OmenKey>>) {
                 let code = u16::from_ne_bytes([buf[18], buf[19]]);
                 let value = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
 
+                if kind == EV_MSC && code == MSC_SCAN && value == SCAN_FN_P {
+                    debug!("Fn+P");
+                    crate::shared::note_profile_asked();
+                }
                 if kind == EV_KEY && value == PRESS && (code == KEY_PROG1 || code == KEY_PROG2) {
                     let want = *action.lock().unwrap_or_else(|e| e.into_inner());
                     if want.opens_window() {
@@ -168,6 +179,9 @@ fn cycle_profile() {
     crate::shared::note_profile_asked();
     match pp.set(&choices[next]) {
         Ok(()) => info!("OMEN key: profile {current} -> {}", choices[next]),
-        Err(e) => warn!("OMEN key: could not change the profile: {e}"),
+        Err(e) => {
+            crate::shared::forget_profile_asked();
+            warn!("OMEN key: could not change the profile: {e}");
+        }
     }
 }

@@ -89,7 +89,8 @@ pub fn auto_hands_over() -> bool {
 /// Which revision of this project's 8D24 changes the loaded hp-wmi carries
 /// (kernel/hp-wmi-8d24/fix-auto.sh): 0 for stock, 1 for a build with only
 /// the automatic-mode fix, 2 when a pwm of 0 also stops the fans, a power
-/// change no longer writes a 0 W PL1 and Unleashed reads as performance.
+/// change no longer writes a 0 W PL1 and Unleashed reads as performance, 3
+/// when Fn+P goes on to Unleashed.
 pub fn hp_wmi_fixes() -> u8 {
     match std::fs::read_to_string("/sys/module/hp_wmi/parameters/omen_fixes") {
         Ok(v) => v.trim().parse().unwrap_or(0),
@@ -98,7 +99,7 @@ pub fn hp_wmi_fixes() -> u8 {
 }
 
 /// The revision install.sh builds.
-pub const HP_WMI_FIXES: u8 = 2;
+pub const HP_WMI_FIXES: u8 = 3;
 
 /// Phase 1 §6.3: OGH's own `profiles.json` bounds are 18-48, i.e. 1800-4800 RPM.
 pub const DEFAULT_MIN_RPM: u32 = 1800;

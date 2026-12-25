@@ -321,8 +321,8 @@ const I18N = {
       "Dört bölge de aynı tonda, tayf boyunca dönüyor.",
 
     /* ── power limits, Unleashed, fan algorithm ─────────────── */
-    "OMEN Gaming Hub's fourth mode: PL1 up to 71 W and the shared CPU+GPU limit raised, with the palm rest held under its limit. Firmware profile 0x04.":
-      "OMEN Gaming Hub'ın dördüncü modu: PL1 71 W'a kadar, CPU+GPU ortak sınırı yükseltilmiş, avuç içi yüzeyi sınırının altında tutuluyor. Firmware profili 0x04.",
+    "OMEN Gaming Hub's fourth mode: PL1 above performance's and the shared CPU+GPU limit raised, with the palm rest held under its limit. Firmware profile 0x04.":
+      "OMEN Gaming Hub'ın dördüncü modu: PL1 performansınkinin üstünde, CPU+GPU ortak sınırı yükseltilmiş, avuç içi yüzeyi sınırının altında tutuluyor. Firmware profili 0x04.",
     "Surface": "Yüzey",
     "Power limits": "Güç sınırları",
     "What OMEN Gaming Hub sets around its modes, with HP's own ranges for this board. Unleashed raises the CPU's sustained limit and holds the palm rest under a temperature by taking it back down; the shared limit is what the CPU and GPU may draw together.":
@@ -353,8 +353,11 @@ const I18N = {
 
     /* ── rules: refresh rate, GameMode ──────────────────────── */
     "refresh: leave alone": "yenileme: dokunma",
-    "pick a profile, a fan mode or a refresh rate - otherwise there is nothing to apply":
-      "bir profil, bir fan modu ya da bir yenileme hızı seç - yoksa uygulanacak bir şey yok",
+    "pick a profile, a fan mode, a refresh rate or a colour - otherwise there is nothing to apply":
+      "bir profil, bir fan modu, bir yenileme hızı ya da bir renk seç - yoksa uygulanacak bir şey yok",
+    "keyboard: leave alone": "klavye: dokunma",
+    "keyboard: one colour": "klavye: tek renk",
+    "keyboard": "klavye",
     "A refresh rate is applied by a helper in your desktop session, because the screen belongs to it and not to the service. Turn the helper on once with":
       "Yenileme hızını masaüstü oturumundaki bir yardımcı uygular, çünkü ekran servise değil oturuma aittir. Yardımcıyı bir kez şununla aç:",
     ". It works on KDE, Hyprland, sway and X11; GNOME offers no way to do it.":
@@ -596,3 +599,21 @@ Object.assign(I18N.tr, {
   "Active Profile": "Etkin profil",
 });
 
+
+/* The GPU's and the palm rest's curves, and the automatic switches. */
+Object.assign(I18N.tr, {
+  "Palm rest": "Avuç içi",
+  "Remove": "Kaldır",
+  "curve removed": "eğri kaldırıldı",
+  "The main curve, read at the CPU's temperature.":
+    "Ana eğri, CPU'nun sıcaklığına göre okunur.",
+  "The main curve, read at the hotter of CPU and GPU until the GPU has its own.":
+    "Ana eğri; GPU'nun kendi eğrisi olana kadar CPU ile GPU'dan sıcak olanına göre okunur.",
+  "In force next to the main curve: the fans run at whichever asks for more.":
+    "Ana eğriyle birlikte yürürlükte: fanlar hangisi daha fazlasını istiyorsa onda döner.",
+  "No curve of its own yet. Shown is OMEN Gaming Hub's table; Edit starts from it, and it applies once saved.":
+    "Henüz kendi eğrisi yok. Görünen, OMEN Gaming Hub'ın tablosu; Düzenle ondan başlar ve kaydedilince uygulanır.",
+  "Whenever the profile is low-power": "Profil düşük güçteyken",
+  "Count a weak adapter as battery": "Zayıf adaptörü pil say",
+  "Performance profile when nothing is chosen here": "Burada seçim yoksa performans profili",
+});

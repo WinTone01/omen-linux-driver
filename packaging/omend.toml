@@ -77,9 +77,28 @@ curve = [
   { temp_c = 90.0, rpm = 3300 },
 ]
 
+# The GPU and the palm rest can each have a curve of their own, as in OMEN
+# Gaming Hub's custom fan control. With a gpu_curve, the curve above follows
+# the CPU alone; the fans always run at whichever asks for most. These are the
+# Hub's tables - 'omenctl curve gpu default' and 'omenctl curve surface
+# default' write them.
+#
+# gpu_curve = [
+#   { temp_c = 45.0, rpm = 0    },
+#   { temp_c = 50.0, rpm = 1800 },
+#   { temp_c = 70.0, rpm = 2400 },
+#   { temp_c = 80.0, rpm = 3300 },
+# ]
+# surface_curve = [
+#   { temp_c = 45.0, rpm = 0    },
+#   { temp_c = 50.0, rpm = 2400 },
+#   { temp_c = 55.0, rpm = 3000 },
+#   { temp_c = 60.0, rpm = 3300 },
+# ]
+
 [safety]
-# Above this temperature the curve is abandoned and control returns to the EC.
-# It must be ABOVE the top of the curve (95 C), otherwise the curve's most
+# Above this temperature the curve is abandoned and the fans go to full power.
+# It must be ABOVE the top of the curve (90 C here), otherwise the curve's most
 # aggressive region can never be used. omend checks this at startup.
 critical_c = 97.0
 
@@ -111,15 +130,15 @@ stall_grace_secs = 6
 # can set them too. Only the animation belongs to the daemon, because an
 # animation is a thing that has to keep running.
 #
-# none / breathing / wave / spectrum. Turning an effect off puts the zones back
+# none / breathing / wave / spectrum / pulse / chase / gradient. Turning an effect off puts the zones back
 # to the colours they had before it started.
 effect = "none"
 
 # 1 (slowest, a twelve-second cycle) to 10 (fastest, a second and a half).
 speed = 5
 
-# Base colour for the effects that take one - breathing does, the two hue
-# effects supply their own. OMEN red by default.
+# Base colour for the effects that take one - wave and spectrum supply their
+# own. OMEN red by default.
 color = [232, 17, 35]
 
 # Put the zone colours back when the daemon starts.
@@ -143,10 +162,8 @@ fps = 10
 [graphics]
 # Whether the discrete GPU may suspend when nothing is using it.
 #
-# This is not a graphics switch: this board has no mux. The panel is wired to
-# the integrated GPU - the NVIDIA card has only an HDMI connector, there is no
-# gpu_mux_mode, and the DSDT does not mention a mux - so there is nothing to
-# switch the screen to. Programs run on the integrated GPU unless they ask for
+# This is not the graphics switch - that is a firmware setting, changed with
+# 'omenctl gpu mux'. In hybrid mode programs run on the integrated GPU unless they ask for
 # the other one:
 #
 #   __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia <program>
@@ -198,6 +215,10 @@ game_performance = true
 # An adapter the firmware counts as too weak for this machine gets the
 # on_battery rule, as if unplugged (the Hub's switch to Eco).
 weak_adapter_is_battery = false
+#
+# The internal panel's refresh rate while the profile is low-power. The Hub's
+# Eco mode always does this with 60. Applied by 'omenctl session'.
+# eco_refresh_hz = 60
 
 # Per-application profiles. While one of these programs is running the machine
 # switches to the settings given here, and goes back to what it was doing when
@@ -214,6 +235,7 @@ weak_adapter_is_battery = false
 # profile = "performance"
 # fan = { mode = "curve" }
 # curve = "performance"        # quiet / default / performance
+# zones = [[232, 17, 35]]      # keyboard colour; four of them for a zone each
 #
 # 'curve' names one of the built-in curves to run while the program is open.
 # The curve above in [fan] is not touched: the named one is swapped into the
@@ -298,11 +320,13 @@ weak_adapter_is_battery = false
 
 [power]
 # Unleashed, OMEN Gaming Hub's fourth mode - omenctl profile unleashed.
-# Needs omen-kbd-rgb 0.3.0 on board 8D24. The ranges are HP's own for this
-# board, and values outside them are refused.
-unleashed_pl1_w = 71          # PL1 in Unleashed, 25-71 W
-unleashed_surface_c = 54      # the palm rest is held under this, 44-54 C
-unleashed_tpp_offset_w = 20   # added to the shared CPU+GPU limit, 0-20 W
+# On boards 8D24 and 8E35. The ranges are HP's own for each board, and values
+# outside them are refused. Left out, each is the most HP allows on the board
+# omend finds itself on - so these three are commented out:
+#                                                            8D24    8E35
+# unleashed_pl1_w = 71         # PL1 in Unleashed, W         25-71   45-80
+# unleashed_surface_c = 54     # the palm rest's limit, C    44-54   42-54
+# unleashed_tpp_offset_w = 20  # added to the shared limit   0-20    0-27
 
 # The same addition in the performance profile. HP's default is none.
 performance_tpp_offset_w = 0
@@ -315,7 +339,8 @@ min_battery_performance = 10
 min_battery_unleashed = 40
 #
 # Not settings: on mains omend also holds the palm rest under HP's limit in
-# every profile (52 C balanced, 54 C performance), as the Hub does -
+# every profile (52 C balanced, 54 C performance; 55 C in both on 8E35) and
+# writes PL1 again every 30 s, as the Hub does -
 # docs/usage.md, "The palm rest and the battery".
 
 # The CPU's energy-performance preference follows the profile. Ignored while
