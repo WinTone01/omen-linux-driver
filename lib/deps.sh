@@ -111,19 +111,39 @@ deps_install() {
 
 # ── downloads ────────────────────────────────────────────────────────
 
+# deps_kernel_tag KVER - the upstream tag a kernel release was built from.
+#
+#   7.3.9-1-cachyos -> v7.3.9 ; 7.4.0-arch1-1 -> v7.4 ; 7.5.0-rc2-1 -> v7.5-rc2
+deps_kernel_tag() {
+    local re='^([0-9]+\.[0-9]+)(\.([0-9]+))?(-(rc[0-9]+))?'
+    [[ $1 =~ $re ]] || return 1
+    if [ -n "${BASH_REMATCH[5]}" ]; then
+        printf 'v%s-%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[5]}"
+    elif [ "${BASH_REMATCH[3]:-0}" != 0 ]; then
+        printf 'v%s.%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}"
+    else
+        printf 'v%s' "${BASH_REMATCH[1]}"
+    fi
+}
+
 # deps_fetch_kernel_file REF PATH OUT
 #
-# One file from Linus' tree at a tag or branch. raw.githubusercontent.com
+# One file from the kernel tree at a tag or branch: the stable tree for a
+# stable tag (v7.3.9), which Linus' does not have, and Linus' for the rest. raw.githubusercontent.com
 # rate-limits unauthenticated clients (HTTP 429, seen on install 2026-11-08),
 # so it is tried after git.kernel.org rather than alone, each with retries,
 # and the result has to look like C before it replaces OUT - an error page
 # saved as hp-wmi.c fails much later and much less clearly.
 deps_fetch_kernel_file() {
     local ref=$1 path=$2 out=$3 tmp url
+    local korg=torvalds github=torvalds
+    if [[ $ref =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        korg=stable github=gregkh
+    fi
     local urls=(
-        "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/$path?h=$ref"
-        "https://raw.githubusercontent.com/torvalds/linux/$ref/$path"
-        "https://github.com/torvalds/linux/raw/$ref/$path"
+        "https://git.kernel.org/pub/scm/linux/kernel/git/$korg/linux.git/plain/$path?h=$ref"
+        "https://raw.githubusercontent.com/$github/linux/$ref/$path"
+        "https://github.com/$github/linux/raw/$ref/$path"
     )
     deps_have curl || deps_install curl >/dev/null || return 1
     tmp=$(mktemp "${out}.XXXXXX") || return 1
@@ -143,6 +163,8 @@ deps_fetch_kernel_file() {
             fi
             printf '    attempt %d/3 failed: %s\n' "$try" \
                 "${err:-the download was not a source file}"
+            # Not there is an answer, not a hiccup: asking again is no use.
+            [[ $err == *"error: 404"* ]] && break
             [ "$try" -lt 3 ] && { printf '    retrying in 5 s\n'; sleep 5; }
         done
         printf '    trying the next mirror\n'

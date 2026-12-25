@@ -29,8 +29,8 @@
 #     platform_profile until the module is loaded again.
 # hp_wmi.firmware_auto=0 turns all five off.
 #
-# Works on both shapes of hp-wmi.c the build meets (7.2 and 7.3+): it anchors
-# on lines both have, and refuses rather than guessing if one is missing.
+# Works on every shape of hp-wmi.c the build meets (7.2 to 7.5): it anchors
+# on lines they all have, and refuses rather than guessing if one is missing.
 #
 # Usage: bash fix-auto.sh /path/to/hp-wmi.c
 # Exit codes: 0 applied, 2 an anchor is missing, 3 already applied.
@@ -67,7 +67,9 @@ need "$RESET_DEF"
 need "$MAX_RESET_DEF"
 need "$AUTO_CANCEL"
 need "$CLAMP"
-PL_ACTUALISE=$'\tif (actual_profile == PLATFORM_PROFILE_PERFORMANCE) {'
+# A prefix: up to 7.4 the condition ends here, from 7.5 it goes on to the next
+# line (no_power_limit_reset, which 8D24's entry there does not set).
+PL_ACTUALISE=$'\tif (actual_profile == PLATFORM_PROFILE_PERFORMANCE'
 need "$PL_ACTUALISE"
 TP_PERF=$'\tif (tp == victus_s_thermal_params.performance ||'
 need "$TP_PERF"
@@ -139,7 +141,7 @@ $0 == tp_perf {
   print "\t    tp == victus_s_thermal_params.performance ||"
   next
 }
-$0 == pl_actualise {
+index($0, pl_actualise) == 1 {
   print "\t/* 8D24: 0 would land in the EC as a 0 W PL1; omend restores the profile'"'"'s. */"
   print "\tif (actual_profile == PLATFORM_PROFILE_PERFORMANCE && hp_wmi_auto_is_ff())"
   print "\t\treturn NOTIFY_DONE;"

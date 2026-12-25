@@ -3,7 +3,8 @@
 #
 # Why out-of-tree: Arch/CachyOS do not package the kernel SOURCE, only the
 # headers. So we fetch hp-wmi.c from the upstream tag matching the running
-# kernel and build it as a single module.
+# kernel - 7.3.9 gets v7.3.9, so the fixes that went into 7.3.x stay in - and
+# build it as a single module.
 #
 # Usage:
 #   bash build-module.sh                 # fetch, patch, build
@@ -23,7 +24,7 @@ while [ $# -gt 0 ]; do
     --install)  INSTALL=1 ;;
     --board)    BOARD=${2:?--board expects a board name}; shift ;;
     --board=*)  BOARD=${1#--board=} ;;
-    -h|--help)  sed -n '2,14p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help)  sed -n '2,15p' "$0" | sed 's/^# \?//'; exit 0 ;;
     *)          echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -82,10 +83,10 @@ else
   echo "  toolchain : gcc"
 fi
 
-# The upstream tag matching the running kernel's major version.
-# 7.2.3-1-cachyos -> v7.2 ; 7.3.0-rc2 -> v7.3
+# The upstream tag the running kernel was built from (7.3.9-1-cachyos ->
+# v7.3.9), and the release it belongs to (v7.3), which names the DKMS package.
 BASE=$(printf '%s' "$KVER" | sed 's/^\([0-9]\+\.[0-9]\+\).*/\1/')
-TAG="v$BASE"
+TAG=$(deps_kernel_tag "$KVER") || die "cannot tell the upstream version of kernel $KVER"
 echo "  tag    : $TAG"
 
 say "2. Downloading hp-wmi.c"
@@ -93,15 +94,38 @@ mkdir -p "$WORK"
 # git.kernel.org first, GitHub as the fallback, retried on a rate limit. A
 # copy from an earlier run for the same tag is used if every mirror fails:
 # the file at a tag does not change.
-if ! deps_fetch_kernel_file "$TAG" drivers/platform/x86/hp/hp-wmi.c "$WORK/hp-wmi.c.new"; then
-  if [ -s "$WORK/hp-wmi.c.$TAG" ]; then
-    echo "  every mirror failed; using the copy downloaded earlier for $TAG"
-    cp "$WORK/hp-wmi.c.$TAG" "$WORK/hp-wmi.c.new"
+fetch_source() {
+  if deps_fetch_kernel_file "$1" drivers/platform/x86/hp/hp-wmi.c "$WORK/hp-wmi.c.new"; then
+    cp "$WORK/hp-wmi.c.new" "$WORK/hp-wmi.c.$1"
+  elif [ -s "$WORK/hp-wmi.c.$1" ]; then
+    echo "  every mirror failed; using the copy downloaded earlier for $1"
+    cp "$WORK/hp-wmi.c.$1" "$WORK/hp-wmi.c.new"
   else
-    die "download failed from every mirror. Is the tag $TAG correct, and is the network up?"
+    return 1
   fi
+}
+
+# Without the stable source, the release it started from still builds and
+# still drives the fans - but it lacks every hp-wmi fix made since, which the
+# module being replaced may have. That is said here and again at the end.
+OLDER_SOURCE=""
+warn_older_source() {
+  [ -n "$OLDER_SOURCE" ] || return 0
+  printf '\n\033[33mWARNING:\033[0m %s\n' "$OLDER_SOURCE"
+}
+if ! fetch_source "$TAG"; then
+  NO_SOURCE="download failed from every mirror. Is the tag $TAG correct, and is the network up?"
+  case $TAG in
+    "v$BASE"|*-rc*) die "$NO_SOURCE" ;;
+  esac
+  echo "  $TAG could not be downloaded; trying v$BASE"
+  fetch_source "v$BASE" || die "$NO_SOURCE"
+  OLDER_SOURCE="this module is built from v$BASE, not $TAG: the source of $TAG could
+  not be downloaded. It lacks the hp-wmi fixes made between the two. Run this
+  again later to get them."
+  TAG="v$BASE"
+  warn_older_source
 fi
-cp "$WORK/hp-wmi.c.new" "$WORK/hp-wmi.c.$TAG"
 mv -f "$WORK/hp-wmi.c.new" "$WORK/hp-wmi.c"
 echo "  $(wc -l < "$WORK/hp-wmi.c") lines downloaded"
 
@@ -121,6 +145,10 @@ if [ -n "$KO" ] && command -v strings >/dev/null; then
   echo "  (they are not expected to match exactly; a large gap suggests a distro patch)"
 fi
 
+# Whether this build is for 8D24, the board the changes in step 3b are for.
+FOR_BOARD=$BOARD
+[ "$FOR_BOARD" != auto ] || FOR_BOARD=$(cat /sys/class/dmi/id/board_name 2>/dev/null || true)
+
 say "3. Adding the board entry"
 ADD_RC=0
 bash "$HERE/add-board.sh" "$WORK/hp-wmi.c" "$BOARD" || ADD_RC=$?
@@ -131,7 +159,7 @@ case $ADD_RC in
     # the one already loaded, and then keeping it alive through DKMS for every
     # future kernel, is maintenance for nothing - except on 8D24, where the
     # automatic-mode fix below is still worth a module of its own.
-    if [ "$(cat /sys/class/dmi/id/board_name 2>/dev/null)" = 8D24 ]; then
+    if [ "$FOR_BOARD" = 8D24 ]; then
       echo "  The kernel's own hp-wmi covers this board; building anyway for the"
       echo "  automatic-mode fix (step 3b)."
     else
@@ -156,7 +184,16 @@ FIX_RC=0
 bash "$HERE/fix-auto.sh" "$WORK/hp-wmi.c" || FIX_RC=$?
 case $FIX_RC in
   0|3) ;;
-  *) echo "  WARNING: the 8D24 changes did not apply to this hp-wmi.c; building without them" ;;
+  *)
+    # On 8D24 a module without them stops the fans in automatic mode, and
+    # DKMS would put it ahead of the kernel's own. Elsewhere they do nothing.
+    [ "$FOR_BOARD" != 8D24 ] ||
+      die "the 8D24 changes do not apply to hp-wmi.c from $TAG (see above), so nothing was
+  built or installed. The hp-wmi you have is untouched. fix-auto.sh needs
+  updating for this kernel; please report it with the lines above."
+    echo "  WARNING: the 8D24 changes did not apply to this hp-wmi.c; building without"
+    echo "  them. They do nothing on $FOR_BOARD, so nothing is lost here."
+    ;;
 esac
 
 say "4. Building"
@@ -202,7 +239,7 @@ cat <<EOF
     bash $0 --install
 EOF
 
-[ "$INSTALL" = 1 ] || exit 0
+[ "$INSTALL" = 1 ] || { warn_older_source; exit 0; }
 
 say "6. DKMS registration"
 deps_have dkms || deps_install dkms || die "dkms is missing and could not be installed."
@@ -238,7 +275,8 @@ sudo dkms add    -m "$PKG" -v "$VER"
 sudo dkms build  -m "$PKG" -v "$VER"
 sudo dkms install -m "$PKG" -v "$VER" --force
 echo
-echo "  Registered. To remove: sudo dkms remove -m $PKG -v $VER --all"
+echo "  Registered, from $TAG. To remove: sudo dkms remove -m $PKG -v $VER --all"
 echo "  NOTE: DKMS puts the module in /updates, ahead of the in-tree version."
-echo "  If the kernel's MAJOR version changes (7.2 -> 7.3), rebuild this"
-echo "  package; the downloaded source still belongs to the old tag."
+echo "  DKMS keeps building this same source. Run this again after a kernel update"
+echo "  (7.3.9 -> 7.3.11, 7.3 -> 7.4) to pick up the newer hp-wmi."
+warn_older_source
